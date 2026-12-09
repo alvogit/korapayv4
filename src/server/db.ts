@@ -453,7 +453,7 @@ export async function purgeDummyDataAndSyncActualCustomers() {
 }
 
 export async function connectDatabase() {
-  const rawUri = (process.env.MONGODB_URI || '').trim().replace(/^["']|["']$/g, '');
+  const uri = "mongodb://barber:Alvin%405735@ac-mvl6t06-shard-00-00.2hdovbb.mongodb.net:27017,ac-mvl6t06-shard-00-01.2hdovbb.mongodb.net:27017,ac-mvl6t06-shard-00-02.2hdovbb.mongodb.net:27017/korapay?ssl=true&replicaSet=atlas-b62e63-shard-0&authSource=admin&retryWrites=true&w=majority&appName=korapay";
   const isPlaceholder =
     !rawUri ||
     rawUri.startsWith('MY_') ||
