@@ -12,11 +12,11 @@ function cleanEnvVar(val?: string): string {
   return cleaned.trim();
 }
 
-const DARAJA_CONSUMER_KEY = cleanEnvVar(process.env.MPESA_CONSUMER_KEY);
-const DARAJA_CONSUMER_SECRET = cleanEnvVar(process.env.MPESA_CONSUMER_SECRET);
-const DARAJA_SHORTCODE = cleanEnvVar(process.env.MPESA_SHORTCODE);
-const DARAJA_PASSKEY = cleanEnvVar(process.env.MPESA_PASSKEY);
-let DARAJA_CALLBACK_URL = cleanEnvVar(process.env.MPESA_CALLBACK_URL);
+const DARAJA_CONSUMER_KEY = 'glEOg8LJY6veABD1o9ajOXxagGzpx6AbhCiReWVrmNQ6UGGT';
+const DARAJA_CONSUMER_SECRET = "4m4ibJM8672GUvy7MedrJjDvHa7ja1AGCGhJooGx0MqxAVBjjlwYgvcxtXRTAWET";
+const DARAJA_SHORTCODE = '3562007';
+const DARAJA_PASSKEY = '14c636c269cedd499f75f97546ce303c2dbc3f57092f325eac547bed42782215';
+const DARAJA_CALLBACK_URL = 'https://merchant.korapay.co.ke/api/mpesa/callback';
 if (!DARAJA_CALLBACK_URL) {
   const appUrl = cleanEnvVar(process.env.APP_URL);
   if (appUrl) {
@@ -322,7 +322,7 @@ export async function initiatePaymentRequest(
       BusinessShortCode: shortcode,
       Password: password,
       Timestamp: timestamp,
-      TransactionType: transactionType,
+      TransactionType: 'CustomerBuyGoodsOnline',
       Amount: Math.round(amount),
       PartyA: phoneNumber,
       PartyB: tillNumber,
@@ -923,7 +923,7 @@ export async function initiateRfidCardTopUpStk(cardUid: string, tenantId: string
       BusinessShortCode: shortcode,
       Password: password,
       Timestamp: timestamp,
-      TransactionType: transactionType,
+      TransactionType: 'CustomerBuyGoodsOnline',
       Amount: Math.round(amount),
       PartyA: phoneNumber,
       PartyB: tillNumber,
@@ -1021,7 +1021,7 @@ export async function initiateWalletTopUpRequest(tenantId: string, rawPhoneNumbe
       BusinessShortCode: shortcode,
       Password: password,
       Timestamp: timestamp,
-      TransactionType: transactionType,
+      TransactionType: 'CustomerBuyGoodsOnline',
       Amount: Math.round(amount),
       PartyA: phoneNumber,
       PartyB: shortcode,
