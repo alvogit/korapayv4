@@ -16,10 +16,8 @@ export async function sendSmsLeopard(
   messageText: string
 ): Promise<SmsLeopardSendResult> {
   const cleanPhone = recipientPhone.replace(/[^0-9]/g, '');
-  const apiKey = process.env.SMS_LEOPARD_API_KEY || '';
-  const apiSecret = process.env.SMS_LEOPARD_API_SECRET || '';
-  const senderId = process.env.SMS_LEOPARD_SENDER_ID || 'KORAPAY';
-
+  const apiKey = 'Vl3ip9oFJLDOQy3TO7w2';
+  const apiSecret = 'mMsyC0NFcFMf6SPtMv9eoLeLussdUUyqMrJRJoxj';
   // If real SMS Leopard credentials are provided
   if (apiKey && apiSecret) {
     try {
