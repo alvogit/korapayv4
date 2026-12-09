@@ -1,0 +1,2559 @@
+#include <WiFi.h>
+#include <Wire.h>
+#include <SPI.h>
+#include <HardwareSerial.h>
+#include <Adafruit_GFX.h>
+#include <Adafruit_ILI9341.h>
+#include <PubSubClient.h>
+#include <ArduinoJson.h>
+#include <Preferences.h>
+#include <Adafruit_PN532.h>
+
+// EG915 / LTE-GSM AT-compatible Cellular Modem via TinyGSM
+#define TINY_GSM_MODEM_BG96
+#include <TinyGsmClient.h>
+
+// =====================================================================
+// KORA MILK ATM – PREMIUM FINTECH KIOSK FIRMWARE (ESP32 + 2.8" TFT)
+// Display: 2.8" ILI9341 (320x240 Landscape) | Keypad: TCA8418 I2C
+// Palette: Deep Forest Green + Crisp White + Soft Mint Green
+// Network: Dual WiFi (Primary) + EG915 Cellular (Automatic Fallback)
+// =====================================================================
+
+// ================= PREFERENCES & CALIBRATION =================
+Preferences prefs;
+float mlPerPulse = 6.25;     // Millilitres per flow sensor pulse
+float pricePerLitre = 75.0;  // Default KES / Litre (dynamically updated via MQTT config)
+float pointValueKes = 1.0;   // 1 Loyalty Point = KES 1.0 (configurable)
+int kesPerPoint = 20;        // Customer earns 1 Point per KES 20 spent
+
+// ================= 2.8" ILI9341 TFT PINOUT =================
+#define TFT_RST 13
+#define TFT_SCK 26
+#define TFT_DC 32
+#define TFT_CS 19
+#define TFT_MOSI 18
+#define TFT_BL 4
+
+SPIClass tftSPI(VSPI);
+Adafruit_ILI9341 tft(&tftSPI, TFT_DC, TFT_CS, TFT_RST);
+
+// ================= KORA PREMIUM DESIGN SYSTEM (RGB565) =================
+#define KORA_FOREST 0x0A65       // Deep Forest Green (#0E4D2B) - Primary Brand
+#define KORA_FOREST_DARK 0x0963  // Rich Dark Pine (#092D1A) - Text & Contrast
+#define KORA_MINT_BG 0xE799      // Soft Mint Surface (#E6F4EC) - Accents & Pills
+#define KORA_MINT_ACCENT 0x35C9  // Vibrant Mint Emerald (#34B84A) - Progress & Active
+#define KORA_MPESA_GREEN 0x2585  // Official M-PESA Green (#25B02B)
+#define KORA_BG 0xF7BE           // Clean Off-White Kiosk Canvas (#F7F9F8)
+#define KORA_WHITE 0xFFFF        // Pure Card White (#FFFFFF)
+#define KORA_BORDER 0xD6BA       // Crisp Subtle Card Border (#D6DDD8)
+#define KORA_TEXT 0x10E3         // Deep Charcoal Sans Text (#111C18)
+#define KORA_MUTED 0x6B6D        // Muted Slate Subtitle (#6B7280)
+#define KORA_GOLD 0xEAA0         // Loyalty Star Warm Gold (#ED9600)
+#define KORA_GOLD_BG 0xFF9A      // Warm Cream Gold Tint
+#define KORA_ERROR 0xD945        // Clean Fintech Alert Red (#DC2828)
+
+// ================= RELAYS, BUZZER & SENSORS PINOUT =================
+#define RELAY1_PIN 33  // MOVED: GPIO22 is now I2C SCL
+#define RELAY2_PIN 23  // Pump / Secondary Relay (Active-HIGH)
+//#define BUZZER_PIN          5    // MOVED: GPIO25 is PN532 RESET
+#define FLOW_PIN 34  // Hall-Effect Flow Meter Input
+
+// PN532 I2C RFID reader (shares the bus with TCA8418)
+#define PN532_IRQ 27
+#define PN532_RESET 25
+Adafruit_PN532 nfc(PN532_IRQ, PN532_RESET, &Wire);
+bool pn532Ready = false;
+bool pn532CardLatched = false;
+unsigned long lastPn532Poll = 0;
+const unsigned long PN532_POLL_INTERVAL_MS = 80;
+
+// ================= TCA8418 KEYPAD CONFIGURATION =================
+#define I2C_SDA 21
+#define I2C_SCL 22
+#define KEYPAD_INT 36
+#define TCA_ADDR 0x34
+
+#define REG_CFG 0x01
+#define REG_INT_STAT 0x02
+#define REG_KEY_LCK_EC 0x03
+#define REG_KEY_EVENT_A 0x04
+#define REG_KP_GPIO1 0x1D
+#define REG_KP_GPIO2 0x1E
+#define REG_KP_GPIO3 0x1F
+#define INT_OVR_FLOW 0x08
+
+const char keyMap[4][4] = {
+  { '1', '2', '3', 'C' },
+  { '4', '5', '6', 'D' },
+  { '7', '8', '9', 'A' },
+  { '*', '0', '#', 'B' }
+};
+
+volatile bool interruptFlag = false;
+
+// ================= EG915 GSM MODEM & WIFI CONFIGURATION =================
+#define GSM_RX 14
+#define GSM_TX 12
+
+const char* WIFI_SSID = "PORT 3389";     // Your 2.4GHz WiFi SSID
+const char* WIFI_PASSWORD = "28805106";  // Your WiFi Password
+const unsigned long WIFI_CONNECT_TIMEOUT_MS = 9000;
+
+enum NetworkType {
+  NET_NONE,
+  NET_WIFI,
+  NET_GSM
+};
+NetworkType activeNetwork = NET_NONE;
+
+const char* mqtt_server = "194.163.182.93";  // MQTT Broker IP
+const int mqtt_port = 1883;
+const char* MACHINE_ID = "ATM_NBO_03";  // Matches Machine ID in backend
+
+const char apn[] = "safaricom";
+const char user[] = "";
+const char pass[] = "";
+
+HardwareSerial EG915(1);
+TinyGsm modem(EG915);
+TinyGsmClient gsmClient(modem);
+WiFiClient wifiClient;
+PubSubClient client;
+
+const unsigned long SIGNAL_INTERVAL = 10000;
+unsigned long lastSignalCheck = 0;
+int gsmRSSI = 99;
+int gsmPercent = -1;
+
+// ================= FLOW & ORDER TRANSACTION VARIABLES =================
+volatile long pulseCount = 0;
+volatile unsigned long isrPulseDetectedCount = 0;
+volatile unsigned long lastPulseTime = 0;
+long lastReportedPulseCount = 0;
+
+// Purchase Order State
+bool inputByML = false;  // false = Enter Amount (KES), true = Enter Quantity (ML)
+String rawOrderInput = "";
+int orderAmountKES = 0;
+float dispenseVolumeML = 0.0;
+float dispensedML = 0.0;
+int estimatedPtsEarned = 0;
+bool isRedemptionPour = false;
+
+// Customer & Loyalty Session State
+bool loyaltyDirectRedeem = false;
+String phoneNumber = "";
+String customerName = "Customer";
+int availablePoints = 0;
+int totalPtsEarned = 0;
+int totalPtsRedeemed = 0;
+float availableLitres = 0.0;
+String pointsToRedeem = "";
+String pointsOtpInput = "";
+int redeemedPtsUsed = 0;
+String cardUid = "";
+String lastTx = "";
+
+// ================= KORA KIOSK SCREEN STATES =================
+//  0: Screen 1  – Welcome Home Screen (1: Buy Milk, 2: Check Points, 3: Redeem Points)
+//  2: Screen 2  – Enter Amount (KES) or Quantity (ML) [Toggle with 'A']
+//  3: Screen 3  – Confirm Your Order (1: Edit Order, #: Confirm & Continue)
+//  4: Screen 4  – Select Payment Method (1: M-PESA, 2: CARD)
+// 41: Screen 4b – Enter M-PESA Phone Number
+// 51: Screen 5a – Payment Processing: M-PESA ("Check your phone")
+// 52: Screen 5b – Payment Processing: CARD ("Tap your card to complete payment")
+// 53: Screen 5c – Card Verification Waiting
+// 59: Safety Nozzle Confirmation ("Ready! Place container & press #")
+//  6: Screen 6  – Dispensing Milk (Animated milk bottle filling + live ML & %)
+//  7: Screen 7  – Thank You & Loyalty Rewards
+// 20: Screen L1 – Identify Customer (Tap Loyalty Card or Enter Phone)
+// 21: Screen L1b– Checking Customer Loyalty Profile...
+// 22: Screen L2 – Loyalty Dashboard (Available, Earned, Redeemed, Value)
+// 23: Screen L3 – Redeem Points (Select points & see equivalent ML)
+// 24: Screen L4 – Redemption Confirmation (Points used, Milk ML, Remaining)
+// 25: Screen L4b– Sending / Entering 4-Digit SMS OTP
+// 26: Screen L4c– Verifying OTP...
+// 27: Screen L5 – Redemption Successful!
+// 90: Operator Admin PIN Screen (Press 'D' from Home)
+// 91: Operator Maintenance Menu (1: Flush, 2: 5L Clean, 3: 500mL Test, 4: Network)
+// 92: Operator Pump Cleaning Active
+int state = 0;
+
+// Animation Trackers
+unsigned long lastAnimTick = 0;
+uint8_t animStep = 0;
+
+// Admin & Cleaning Configuration
+const String ADMIN_PIN = "1234";
+String adminPinInput = "";
+bool isCleaningActive = false;
+float cleaningVolumeTarget = 0.0;
+
+// Watchdog Timers
+unsigned long lastWifiAttempt = 0;
+unsigned long lastGsmAttempt = 0;
+unsigned long lastMqttAttempt = 0;
+unsigned long lastActivityTime = 0;
+const unsigned long STATE_TIMEOUT_MS = 120000;
+const unsigned long WIFI_RETRY_INTERVAL = 30000;
+const unsigned long GSM_RETRY_INTERVAL = 120000;
+const unsigned long MQTT_RETRY_INTERVAL = 8000;
+bool gsmOK = false;
+bool wifiOK = false;
+
+// Forward Declarations
+void showSplash(const char* initStep, int progressPct);
+void showWelcomeHome();
+void showOrderInputScreen(bool fullRedraw = true);
+void showConfirmOrderScreen();
+void showSelectPaymentMethod();
+void showMpesaPhoneScreen(bool fullRedraw = true);
+void showMpesaWaitingScreen(bool fullRedraw = true);
+void showCardWaitingScreen(bool fullRedraw = true);
+void showReadyToPourScreen();
+void showThankYouScreen();
+void showLoyaltyIdentifyScreen(bool fullRedraw = true);
+void showLoyaltyDashboard();
+void showRedeemPointsScreen(bool fullRedraw = true);
+void showRedeemConfirmScreen();
+void showOtpInputScreen(bool fullRedraw = true);
+void showRedemptionSuccessScreen();
+void showAdminPinScreen(bool fullRedraw = true);
+void showAdminMenu();
+void showAlertModal(const char* title, const String& msg, bool isError = true);
+void resetToHome();
+void handleUser(char key);
+
+// ================= INTERRUPTS =================
+void IRAM_ATTR pulseISR() {
+  unsigned long now = micros();
+  if (now - lastPulseTime > 2000)  // 2ms debounce
+  {
+    pulseCount++;
+    isrPulseDetectedCount++;
+    lastPulseTime = now;
+  }
+}
+
+void IRAM_ATTR keypadISR() {
+  interruptFlag = true;
+}
+
+// ================= HARDWARE HELPERS =================
+void setPumpRelays(bool on) {
+  digitalWrite(RELAY1_PIN, on ? HIGH : LOW);
+  digitalWrite(RELAY2_PIN, on ? HIGH : LOW);
+}
+
+// void beep(uint16_t ms)
+// {
+//   digitalWrite(BUZZER_PIN, HIGH);
+//   delay(ms);
+//   digitalWrite(BUZZER_PIN, LOW);
+// }
+
+String formatPhoneNumber(String raw) {
+  raw.trim();
+  if (raw.startsWith("0")) {
+    return "254" + raw.substring(1);
+  } else if (raw.startsWith("+254")) {
+    return raw.substring(1);
+  } else if (!raw.startsWith("254") && raw.length() == 9) {
+    return "254" + raw;
+  }
+  return raw;
+}
+
+String formatNumberWithCommas(long num) {
+  String s = String(num);
+  int len = s.length();
+  if (len <= 3) return s;
+  return s.substring(0, len - 3) + "," + s.substring(len - 3);
+}
+
+void computeOrderTotals() {
+  long val = rawOrderInput.toInt();
+  if (val <= 0) {
+    orderAmountKES = 0;
+    dispenseVolumeML = 0;
+    estimatedPtsEarned = 0;
+    return;
+  }
+
+  if (inputByML) {
+    dispenseVolumeML = (float)val;
+    orderAmountKES = max(1, (int)round((dispenseVolumeML / 1000.0f) * pricePerLitre));
+  } else {
+    orderAmountKES = (int)val;
+    dispenseVolumeML = round(((float)orderAmountKES / pricePerLitre) * 1000.0f);
+  }
+
+  estimatedPtsEarned = max(1, orderAmountKES / kesPerPoint);
+}
+
+// =====================================================================
+// TCA8418 I2C KEYPAD DRIVER
+// =====================================================================
+bool writeRegister(uint8_t reg, uint8_t value) {
+  Wire.beginTransmission(TCA_ADDR);
+  Wire.write(reg);
+  Wire.write(value);
+  return Wire.endTransmission() == 0;
+}
+
+bool readRegister(uint8_t reg, uint8_t& value) {
+  Wire.beginTransmission(TCA_ADDR);
+  Wire.write(reg);
+  if (Wire.endTransmission(false) != 0) return false;
+  if (Wire.requestFrom(TCA_ADDR, (uint8_t)1) != 1) return false;
+  value = Wire.read();
+  return true;
+}
+
+bool initKeypad() {
+  if (!writeRegister(REG_CFG, 0x00)) return false;
+  if (!writeRegister(REG_KP_GPIO1, 0x0F)) return false;
+  if (!writeRegister(REG_KP_GPIO2, 0x1F)) return false;  // Extra 5th column enabled
+  if (!writeRegister(REG_KP_GPIO3, 0x00)) return false;
+  writeRegister(REG_INT_STAT, 0x1F);
+  if (!writeRegister(REG_CFG, 0x81)) return false;
+  return true;
+}
+
+void handleExtraButton() {
+  static unsigned long lastPressTime = 0;
+  unsigned long now = millis();
+  if ((unsigned long)(now - lastPressTime) < 250) return;
+  lastPressTime = now;
+  Serial.println("Extra ATM button pressed -> '#' Continue");
+  handleUser('#');
+}
+
+void processKeyEvents() {
+  uint8_t status = 0;
+  if (!readRegister(REG_INT_STAT, status)) return;
+
+  uint8_t countReg = 0;
+  if (!readRegister(REG_KEY_LCK_EC, countReg)) return;
+
+  uint8_t count = countReg & 0x0F;
+
+  while (count > 0) {
+    uint8_t event = 0;
+    if (!readRegister(REG_KEY_EVENT_A, event)) break;
+    if (event == 0) break;
+
+    // TCA8418 sets bit 7 for a key-PRESS event.
+    // Release events must be ignored completely.
+    bool pressed = (event & 0x80) != 0;
+    uint8_t code = event & 0x7F;
+
+    if (pressed && code >= 1 && code <= 34) {
+      uint8_t row = code / 10;
+      uint8_t col = (code % 10) - 1;
+
+      Serial.printf(
+        "[KEY DEBUG] PRESS event: 0x%02X | Code: %u | Row: %u | Col: %u | State before: %d\\n",
+        event, code, row, col, state);
+
+      if (row < 4 && col < 5) {
+        if (row == 1 && col == 4) {
+          handleExtraButton();
+        } else if (col < 4) {
+          char k = keyMap[row][col];
+          Serial.printf("Key pressed: %c\\n", k);
+          handleUser(k);
+          Serial.printf("[KEY DEBUG] State after handling: %d\\n", state);
+        }
+      }
+    }
+
+    count--;
+  }
+
+  if (status != 0) {
+    writeRegister(REG_INT_STAT, status);
+  }
+}
+
+// =====================================================================
+// KORA MINIMAL VECTOR ICONOGRAPHY & UI PRIMITIVES
+// =====================================================================
+
+// Minimal Milk Bottle Icon
+void drawMilkBottleIcon(int x, int y, uint16_t color, bool filled = false) {
+  tft.fillRoundRect(x + 5, y, 10, 4, 1, color);       // Cap
+  tft.drawRect(x + 6, y + 4, 8, 5, color);            // Neck
+  tft.drawRoundRect(x + 2, y + 9, 16, 20, 4, color);  // Body
+  if (filled) {
+    tft.fillRoundRect(x + 4, y + 15, 12, 12, 2, KORA_MINT_BG);
+  } else {
+    tft.drawFastHLine(x + 5, y + 17, 10, color);
+  }
+}
+
+// 5-Pointed Geometric Star / Loyalty Icon
+void drawStarIcon(int x, int y, uint16_t color) {
+  tft.fillTriangle(x + 10, y + 1, x + 4, y + 18, x + 16, y + 18, color);
+  tft.fillTriangle(x + 1, y + 7, x + 19, y + 7, x + 10, y + 21, color);
+}
+
+// Gift / Rewards Box Icon
+void drawGiftIcon(int x, int y, uint16_t color) {
+  tft.drawRoundRect(x + 2, y + 8, 18, 16, 2, color);  // Box base
+  tft.fillRoundRect(x + 1, y + 5, 20, 5, 1, color);   // Ribbon lid
+  tft.fillRect(x + 9, y + 5, 4, 19, color);           // Vertical ribbon
+  tft.drawCircle(x + 8, y + 3, 2, color);             // Left bow
+  tft.drawCircle(x + 14, y + 3, 2, color);            // Right bow
+}
+
+// Smartphone Icon (M-PESA)
+void drawSmartphoneIcon(int x, int y, uint16_t color, int w = 22, int h = 36) {
+  tft.drawRoundRect(x, y, w, h, 4, color);
+  tft.drawRoundRect(x + 1, y + 1, w - 2, h - 2, 3, color);
+  tft.drawFastHLine(x + w / 2 - 3, y + 4, 6, color);  // Speaker
+  tft.fillCircle(x + w / 2, y + h - 4, 2, color);     // Home dot
+}
+
+// Contactless Bank / Loyalty Card Illustration
+void drawContactlessCardIcon(int x, int y, int w, int h, uint16_t cardBg, uint16_t accent) {
+  tft.fillRoundRect(x, y, w, h, 7, cardBg);
+  tft.drawRoundRect(x, y, w, h, 7, accent);
+  // EMV Gold Chip
+  tft.fillRoundRect(x + 10, y + h / 2 - 6, 14, 11, 2, KORA_GOLD);
+  // Contactless Waves
+  int wx = x + w - 18;
+  int wy = y + 14;
+  tft.drawCircleHelper(wx, wy, 4, 0x06, KORA_WHITE);
+  tft.drawCircleHelper(wx, wy, 7, 0x06, KORA_WHITE);
+  tft.drawCircleHelper(wx, wy, 10, 0x06, KORA_WHITE);
+}
+
+// Animated Checkmark Badge
+void drawCheckmarkCircle(int cx, int cy, int r, uint16_t bgCol, uint16_t checkCol) {
+  tft.fillCircle(cx, cy, r, bgCol);
+  // Thick checkmark lines
+  for (int t = -1; t <= 1; t++) {
+    tft.drawLine(cx - r / 2 + 2, cy + t, cx - 2, cy + r / 2 - 2 + t, checkCol);
+    tft.drawLine(cx - 2, cy + r / 2 - 2 + t, cx + r / 2 + 2, cy - r / 3 + t, checkCol);
+  }
+}
+
+// Top-Right Clean Network & Signal Bars Indicator (White Header Safe)
+void drawSignalIndicator() {
+  tft.fillRect(218, 2, 98, 26, KORA_WHITE);
+
+  int bars = 0;
+  tft.setTextSize(1);
+  tft.setCursor(224, 11);
+
+  if (WiFi.status() == WL_CONNECTED) {
+    tft.setTextColor(KORA_FOREST);
+    tft.print("WiFi");
+    long rssi = WiFi.RSSI();
+    if (rssi >= -85) bars = 1;
+    if (rssi >= -75) bars = 2;
+    if (rssi >= -65) bars = 3;
+    if (rssi >= -55) bars = 4;
+  } else {
+    tft.setTextColor(KORA_MUTED);
+    tft.print("4G/GSM");
+    if (gsmRSSI >= 0 && gsmRSSI <= 31) {
+      bars = 1;
+      if (gsmRSSI >= 8) bars = 2;
+      if (gsmRSSI >= 14) bars = 3;
+      if (gsmRSSI >= 20) bars = 4;
+    }
+  }
+
+  int startX = 272;
+  int baseY = 21;
+  for (int i = 0; i < 4; i++) {
+    int bh = 4 + i * 3;
+    uint16_t col = (i < bars) ? KORA_MINT_ACCENT : KORA_BORDER;
+    tft.fillRect(startX + i * 6, baseY - bh, 4, bh, col);
+  }
+
+  // Online MQTT dot
+  uint16_t mqttDot = client.connected() ? KORA_MINT_ACCENT : KORA_GOLD;
+  tft.fillCircle(306, 15, 3, mqttDot);
+}
+
+// Top KORA Fintech Brand Bar (30px height)
+void drawTopBar(const char* rightContext = "") {
+  tft.fillRect(0, 0, 320, 30, KORA_WHITE);
+  tft.drawFastHLine(0, 30, 320, KORA_BORDER);
+
+  // Minimal KORA Leaf/Drop Emblem + Brand Wordmark
+  tft.fillRoundRect(10, 6, 18, 18, 5, KORA_FOREST);
+  tft.fillCircle(19, 16, 4, KORA_MINT_BG);
+  tft.fillTriangle(19, 8, 15, 15, 23, 15, KORA_MINT_BG);
+
+  tft.setTextSize(2);
+  tft.setTextColor(KORA_FOREST);
+  tft.setCursor(34, 8);
+  tft.print("KORA");
+
+  if (rightContext && strlen(rightContext) > 0) {
+    tft.setTextSize(1);
+    tft.setTextColor(KORA_MUTED);
+    tft.setCursor(92, 12);
+    tft.print(rightContext);
+  }
+
+  drawSignalIndicator();
+}
+
+// Rounded Button Pill Component
+void drawPillButton(int x, int y, int w, int h, const char* label, bool primary) {
+  if (primary) {
+    tft.fillRoundRect(x, y, w, h, 8, KORA_FOREST);
+    tft.setTextColor(KORA_WHITE);
+  } else {
+    tft.fillRoundRect(x, y, w, h, 8, KORA_WHITE);
+    tft.drawRoundRect(x, y, w, h, 8, KORA_BORDER);
+    tft.setTextColor(KORA_TEXT);
+  }
+
+  tft.setTextSize(1);
+  int16_t tx = x + (w - (int)strlen(label) * 6) / 2;
+  int16_t ty = y + (h - 8) / 2;
+  tft.setCursor(max(x + 4, (int)tx), ty);
+  tft.print(label);
+}
+
+// =====================================================================
+// SCREEN 0 – STARTUP SPLASH SCREEN
+// =====================================================================
+void showSplash(const char* initStep, int progressPct) {
+  if (progressPct == 0) {
+    tft.fillScreen(KORA_WHITE);
+
+    // Animated KORA Logo Reveal
+    tft.fillRoundRect(136, 42, 48, 48, 12, KORA_MINT_BG);
+    delay(120);
+    tft.fillRoundRect(142, 48, 36, 36, 9, KORA_FOREST);
+    tft.fillCircle(160, 69, 8, KORA_WHITE);
+    tft.fillTriangle(160, 54, 152, 68, 168, 68, KORA_WHITE);
+    delay(180);
+
+    tft.setTextSize(3);
+    tft.setTextColor(KORA_FOREST);
+    tft.setCursor(116, 102);
+    tft.print("KORA");
+
+    tft.setTextSize(1);
+    tft.setTextColor(KORA_MUTED);
+    tft.setCursor(92, 134);
+    tft.print("Freshness, made simple.");
+
+    // Minimal Loading Track
+    tft.fillRoundRect(80, 176, 160, 6, 3, KORA_MINT_BG);
+  }
+
+  // Update Progress Bar & Initialization Label cleanly
+  int fillW = constrain((160 * progressPct) / 100, 6, 160);
+  tft.fillRoundRect(80, 176, fillW, 6, 3, KORA_FOREST);
+
+  tft.fillRect(40, 192, 240, 18, KORA_WHITE);
+  tft.setTextSize(1);
+  tft.setTextColor(KORA_MUTED);
+  int16_t sx = (320 - (int)strlen(initStep) * 6) / 2;
+  tft.setCursor(max(20, (int)sx), 196);
+  tft.print(initStep);
+}
+
+// =====================================================================
+// SCREEN 1 – WELCOME HOME SCREEN (State 0)
+// =====================================================================
+void showWelcomeHome() {
+  tft.fillScreen(KORA_BG);
+  drawTopBar("Milk ATM");
+
+  // Greeting Header
+  tft.setTextSize(2);
+  tft.setTextColor(KORA_TEXT);
+  tft.setCursor(12, 38);
+  tft.print("Welcome to KORA");
+
+  tft.setTextSize(1);
+  tft.setTextColor(KORA_MUTED);
+  tft.setCursor(12, 58);
+  tft.print("Fresh milk, anytime.");
+
+  // 3 Interactive Kiosk Cards (Horizontal 3-Column Layout: 96px wide each)
+  // Card 1: BUY MILK
+  int c1 = 10, cy = 74, cw = 96, ch = 112;
+  tft.fillRoundRect(c1, cy, cw, ch, 8, KORA_FOREST);
+  tft.fillRoundRect(c1 + 8, cy + 8, 22, 14, 4, KORA_MINT_ACCENT);
+  tft.setTextSize(1);
+  tft.setTextColor(KORA_WHITE);
+  tft.setCursor(c1 + 13, cy + 11);
+  tft.print("1");
+  drawMilkBottleIcon(c1 + 38, cy + 20, KORA_WHITE, false);
+  tft.setTextColor(KORA_WHITE);
+  tft.setCursor(c1 + 18, cy + 58);
+  tft.print("BUY MILK");
+  tft.setTextColor(KORA_MINT_BG);
+  tft.setCursor(c1 + 10, cy + 76);
+  tft.print("Get fresh milk");
+  tft.setCursor(c1 + 16, cy + 88);
+  tft.print("in seconds.");
+
+  // Card 2: CHECK MY POINTS
+  int c2 = 112;
+  tft.fillRoundRect(c2, cy, cw, ch, 8, KORA_WHITE);
+  tft.drawRoundRect(c2, cy, cw, ch, 8, KORA_BORDER);
+  tft.fillRoundRect(c2 + 8, cy + 8, 22, 14, 4, KORA_MINT_BG);
+  tft.setTextColor(KORA_FOREST);
+  tft.setCursor(c2 + 16, cy + 11);
+  tft.print("2");
+  drawStarIcon(c2 + 38, cy + 22, KORA_GOLD);
+  tft.setTextColor(KORA_TEXT);
+  tft.setCursor(c2 + 12, cy + 58);
+  tft.print("CHECK POINTS");
+  tft.setTextColor(KORA_MUTED);
+  tft.setCursor(c2 + 18, cy + 76);
+  tft.print("View your");
+  tft.setCursor(c2 + 8, cy + 88);
+  tft.print("loyalty rewards");
+
+  // Card 3: REDEEM MY POINTS
+  int c3 = 214;
+  tft.fillRoundRect(c3, cy, cw, ch, 8, KORA_WHITE);
+  tft.drawRoundRect(c3, cy, cw, ch, 8, KORA_BORDER);
+  tft.fillRoundRect(c3 + 8, cy + 8, 22, 14, 4, KORA_MINT_BG);
+  tft.setTextColor(KORA_FOREST);
+  tft.setCursor(c3 + 16, cy + 11);
+  tft.print("3");
+  drawGiftIcon(c3 + 37, cy + 22, KORA_FOREST);
+  tft.setTextColor(KORA_TEXT);
+  tft.setCursor(c3 + 9, cy + 58);
+  tft.print("REDEEM POINTS");
+  tft.setTextColor(KORA_MUTED);
+  tft.setCursor(c3 + 15, cy + 76);
+  tft.print("Enjoy milk");
+  tft.setCursor(c3 + 9, cy + 88);
+  tft.print("using points.");
+
+  // Bottom Price Pill & Rewards Tagline
+  tft.fillRect(0, 194, 320, 46, KORA_WHITE);
+  tft.drawFastHLine(0, 194, 320, KORA_BORDER);
+
+  tft.fillRoundRect(10, 200, 112, 18, 5, KORA_MINT_BG);
+  tft.setTextColor(KORA_FOREST);
+  tft.setCursor(18, 205);
+  tft.print("KES " + String((int)pricePerLitre) + " / Litre");
+
+  tft.setTextColor(KORA_MUTED);
+  tft.setCursor(128, 205);
+  tft.print("Press 1, 2 or 3 on pad");
+
+  tft.setTextColor(KORA_FOREST_DARK);
+  tft.setCursor(12, 224);
+  tft.print("Every purchase brings you closer to rewards.");
+}
+
+// =====================================================================
+// SCREEN 2 – ENTER AMOUNT OR QUANTITY (State 2)
+// =====================================================================
+void showOrderInputScreen(bool fullRedraw) {
+  computeOrderTotals();
+
+  if (fullRedraw) {
+    tft.fillScreen(KORA_BG);
+    drawTopBar("Buy Milk");
+
+    tft.setTextSize(1);
+    tft.setTextColor(KORA_TEXT);
+    tft.setCursor(12, 38);
+    tft.print("How much milk would you like?");
+
+    // Right-Side Visual Numeric Keypad Grid (Clean Fintech Pad Reference)
+    int kx = 194, ky = 68, kw = 36, kh = 28, gap = 4;
+    const char* padLabels[12] = { "1", "2", "3", "4", "5", "6", "7", "8", "9", "*", "0", "C" };
+    for (int r = 0; r < 4; r++) {
+      for (int c = 0; c < 3; c++) {
+        int bx = kx + c * (kw + gap);
+        int by = ky + r * (kh + gap);
+        tft.fillRoundRect(bx, by, kw, kh, 5, KORA_WHITE);
+        tft.drawRoundRect(bx, by, kw, kh, 5, KORA_BORDER);
+        tft.setTextSize(1);
+        tft.setTextColor(r == 3 && c != 1 ? KORA_MUTED : KORA_TEXT);
+        tft.setCursor(bx + 15, by + 10);
+        tft.print(padLabels[r * 3 + c]);
+      }
+    }
+
+    // Bottom Action Bar
+    drawPillButton(12, 204, 82, 28, "* Clear/Exit", false);
+    drawPillButton(102, 204, 82, 28, "C Delete", false);
+    drawPillButton(194, 204, 116, 28, "# Continue ->", true);
+  }
+
+  // Mode Toggle Tabs (Press 'A' to switch KES <-> ML)
+  int tabY = 54;
+  // Tab 1: Amount (KES)
+  tft.fillRoundRect(12, tabY, 84, 22, 5, !inputByML ? KORA_FOREST : KORA_WHITE);
+  if (inputByML) tft.drawRoundRect(12, tabY, 84, 22, 5, KORA_BORDER);
+  tft.setTextSize(1);
+  tft.setTextColor(!inputByML ? KORA_WHITE : KORA_MUTED);
+  tft.setCursor(20, tabY + 7);
+  tft.print("Amount (KES)");
+
+  // Tab 2: Quantity (ML)
+  tft.fillRoundRect(100, tabY, 84, 22, 5, inputByML ? KORA_FOREST : KORA_WHITE);
+  if (!inputByML) tft.drawRoundRect(100, tabY, 84, 22, 5, KORA_BORDER);
+  tft.setTextColor(inputByML ? KORA_WHITE : KORA_MUTED);
+  tft.setCursor(105, tabY + 7);
+  tft.print("Quantity (ML)");
+
+  // Toggle Hint
+  tft.fillRect(12, 80, 172, 12, KORA_BG);
+  tft.setTextColor(KORA_FOREST);
+  tft.setCursor(12, 81);
+  tft.print("[Press A to switch KES/ML]");
+
+  // Large Numerical Display Card
+  tft.fillRoundRect(12, 95, 172, 62, 8, KORA_WHITE);
+  tft.drawRoundRect(12, 95, 172, 62, 8, KORA_FOREST);
+
+  tft.setTextSize(1);
+  tft.setTextColor(KORA_MUTED);
+  tft.setCursor(20, 103);
+  tft.print(inputByML ? "ENTER QUANTITY (ML)" : "ENTER AMOUNT (KES)");
+
+  tft.setTextSize(3);
+  tft.setTextColor(KORA_TEXT);
+  tft.setCursor(20, 121);
+  String shown = rawOrderInput.length() > 0 ? rawOrderInput : "0";
+  if (shown.length() > 6) shown = shown.substring(shown.length() - 6);
+  tft.print(shown);
+  tft.setTextSize(1);
+  tft.setTextColor(KORA_FOREST);
+  tft.print(inputByML ? " ML" : " KES");
+
+  // Equivalent Conversion Pill
+  tft.fillRoundRect(12, 164, 172, 30, 6, KORA_MINT_BG);
+  tft.setTextSize(1);
+  tft.setTextColor(KORA_FOREST_DARK);
+  tft.setCursor(20, 175);
+  if (rawOrderInput.toInt() > 0) {
+    if (inputByML) {
+      tft.print("Total: KES " + String(orderAmountKES));
+    } else {
+      tft.print("Quantity: " + formatNumberWithCommas((long)dispenseVolumeML) + " ML");
+    }
+  } else {
+    tft.print("Rate: KES " + String((int)pricePerLitre) + " / 1,000 ML");
+  }
+}
+
+// =====================================================================
+// SCREEN 3 – CONFIRM YOUR ORDER (State 3)
+// =====================================================================
+void showConfirmOrderScreen() {
+  tft.fillScreen(KORA_BG);
+  drawTopBar("Order Summary");
+
+  tft.setTextSize(2);
+  tft.setTextColor(KORA_TEXT);
+  tft.setCursor(12, 38);
+  tft.print("Confirm Your Order");
+
+  // Left Milk Bottle Visual Card
+  tft.fillRoundRect(12, 64, 84, 126, 8, KORA_MINT_BG);
+  // Large Clean Milk Bottle Illustration
+  tft.fillRoundRect(42, 78, 24, 8, 2, KORA_FOREST);  // Bottle Cap
+  tft.fillRect(46, 86, 16, 12, KORA_WHITE);          // Neck
+  tft.drawRect(46, 86, 16, 12, KORA_FOREST);
+  tft.fillRoundRect(32, 98, 44, 68, 8, KORA_WHITE);         // Bottle Glass
+  tft.fillRoundRect(35, 118, 38, 45, 6, KORA_MINT_ACCENT);  // Fresh Milk Fill
+  tft.drawRoundRect(32, 98, 44, 68, 8, KORA_FOREST);
+  tft.setTextSize(1);
+  tft.setTextColor(KORA_FOREST_DARK);
+  tft.setCursor(24, 174);
+  tft.print("Fresh Milk");
+
+  // Right Order Details Card
+  tft.fillRoundRect(104, 64, 204, 126, 8, KORA_WHITE);
+  tft.drawRoundRect(104, 64, 204, 126, 8, KORA_BORDER);
+
+  tft.setTextSize(1);
+  tft.setTextColor(KORA_MUTED);
+  tft.setCursor(116, 76);
+  tft.print("QUANTITY SELECTED");
+  tft.setTextSize(2);
+  tft.setTextColor(KORA_TEXT);
+  tft.setCursor(116, 90);
+  tft.print(formatNumberWithCommas((long)dispenseVolumeML) + " ML");
+
+  tft.drawFastHLine(116, 114, 180, KORA_BORDER);
+
+  tft.setTextSize(1);
+  tft.setTextColor(KORA_MUTED);
+  tft.setCursor(116, 122);
+  tft.print("TOTAL AMOUNT");
+  tft.setTextSize(2);
+  tft.setTextColor(KORA_FOREST);
+  tft.setCursor(116, 136);
+  tft.print("KES " + formatNumberWithCommas(orderAmountKES));
+
+  // Loyalty Points Earned Badge
+  tft.fillRoundRect(116, 160, 180, 22, 5, KORA_GOLD_BG);
+  tft.setTextSize(1);
+  tft.setTextColor(KORA_FOREST_DARK);
+  tft.setCursor(124, 167);
+  tft.print("+ Earn " + String(estimatedPtsEarned) + " KORA Points!");
+
+  // Action Buttons
+  drawPillButton(12, 200, 116, 30, "1: Edit Order", false);
+  drawPillButton(136, 200, 172, 30, "#: Confirm & Continue", true);
+}
+
+// =====================================================================
+// SCREEN 4 – SELECT PAYMENT METHOD (State 4)
+// =====================================================================
+void showSelectPaymentMethod() {
+  tft.fillScreen(KORA_BG);
+  drawTopBar("Checkout");
+
+  tft.setTextSize(1);
+  tft.setTextColor(KORA_MUTED);
+  tft.setCursor(12, 38);
+  tft.print("Choose your payment method");
+
+  // Prominent Total Badge
+  String amtBadge = "TOTAL: KES " + formatNumberWithCommas(orderAmountKES);
+  tft.fillRoundRect(190, 34, 118, 20, 5, KORA_MINT_BG);
+  tft.setTextColor(KORA_FOREST);
+  tft.setCursor(198, 40);
+  tft.print(amtBadge);
+
+  // Card 1: M-PESA
+  tft.fillRoundRect(12, 62, 144, 128, 8, KORA_WHITE);
+  tft.drawRoundRect(12, 62, 144, 128, 8, KORA_MPESA_GREEN);
+  tft.fillRoundRect(22, 72, 124, 24, 5, KORA_MPESA_GREEN);
+  tft.setTextSize(2);
+  tft.setTextColor(KORA_WHITE);
+  tft.setCursor(38, 76);
+  tft.print("M-PESA");
+
+  drawSmartphoneIcon(73, 104, KORA_MPESA_GREEN, 22, 34);
+  tft.setTextSize(1);
+  tft.setTextColor(KORA_TEXT);
+  tft.setCursor(30, 148);
+  tft.print("Pay securely");
+  tft.setTextColor(KORA_MUTED);
+  tft.setCursor(30, 160);
+  tft.print("using M-PESA");
+  tft.setTextColor(KORA_MPESA_GREEN);
+  tft.setCursor(44, 175);
+  tft.print("[Press 1]");
+
+  // Card 2: CONTACTLESS CARD
+  tft.fillRoundRect(164, 62, 144, 128, 8, KORA_WHITE);
+  tft.drawRoundRect(164, 62, 144, 128, 8, KORA_FOREST);
+  drawContactlessCardIcon(198, 76, 76, 48, KORA_FOREST, KORA_FOREST_DARK);
+
+  tft.setTextSize(2);
+  tft.setTextColor(KORA_TEXT);
+  tft.setCursor(212, 132);
+  tft.print("CARD");
+  tft.setTextSize(1);
+  tft.setTextColor(KORA_MUTED);
+  tft.setCursor(184, 154);
+  tft.print("Tap your KORA card");
+  tft.setTextColor(KORA_FOREST);
+  tft.setCursor(208, 175);
+  tft.print("[Press 2]");
+
+  drawPillButton(12, 200, 110, 30, "*: Back / Cancel", false);
+}
+
+// =====================================================================
+// SCREEN 4B – M-PESA PHONE ENTRY (State 41)
+// =====================================================================
+void showMpesaPhoneScreen(bool fullRedraw) {
+  if (fullRedraw) {
+    tft.fillScreen(KORA_BG);
+    drawTopBar("M-PESA Express");
+
+    tft.fillRoundRect(12, 40, 296, 26, 6, KORA_MINT_BG);
+    tft.setTextSize(1);
+    tft.setTextColor(KORA_FOREST_DARK);
+    tft.setCursor(22, 49);
+    tft.print("Paying KES " + formatNumberWithCommas(orderAmountKES) + " for " + formatNumberWithCommas((long)dispenseVolumeML) + " ML");
+
+    tft.setTextSize(1);
+    tft.setTextColor(KORA_TEXT);
+    tft.setCursor(16, 78);
+    tft.print("Enter your M-PESA phone number:");
+
+    tft.fillRoundRect(16, 94, 288, 52, 8, KORA_WHITE);
+    tft.drawRoundRect(16, 94, 288, 52, 8, KORA_MPESA_GREEN);
+
+    drawPillButton(16, 198, 90, 30, "* Cancel", false);
+    drawPillButton(114, 198, 72, 30, "C Clear", false);
+    drawPillButton(194, 198, 110, 30, "# Send Prompt", true);
+  }
+
+  tft.fillRect(24, 102, 272, 36, KORA_WHITE);
+  tft.setTextSize(3);
+  tft.setTextColor(KORA_TEXT);
+  tft.setCursor(28, 109);
+  if (phoneNumber.length() == 0) {
+    tft.setTextColor(KORA_MUTED);
+    tft.print("07________");
+  } else {
+    tft.print(phoneNumber);
+  }
+}
+
+// =====================================================================
+// SCREEN 5 – PAYMENT PROCESSING (M-PESA & CARD)
+// =====================================================================
+void showMpesaWaitingScreen(bool fullRedraw) {
+  if (fullRedraw) {
+    tft.fillScreen(KORA_WHITE);
+    drawTopBar("M-PESA Payment");
+
+    // Smartphone Illustration
+    drawSmartphoneIcon(142, 46, KORA_MPESA_GREEN, 36, 58);
+    tft.fillRoundRect(148, 60, 24, 26, 3, KORA_MINT_BG);
+    tft.setTextSize(1);
+    tft.setTextColor(KORA_MPESA_GREEN);
+    tft.setCursor(151, 69);
+    tft.print("PIN");
+
+    tft.setTextSize(2);
+    tft.setTextColor(KORA_TEXT);
+    tft.setCursor(64, 116);
+    tft.print("Check your phone.");
+
+    tft.setTextSize(1);
+    tft.setTextColor(KORA_MUTED);
+    tft.setCursor(32, 142);
+    tft.print("Enter your M-PESA PIN to complete payment.");
+
+    drawPillButton(105, 202, 110, 26, "* Cancel Order", false);
+  }
+
+  // Subtle Smooth Waiting Dots Animation
+  for (int i = 0; i < 4; i++) {
+    uint16_t col = (i == (animStep % 4)) ? KORA_MPESA_GREEN : KORA_MINT_BG;
+    tft.fillCircle(130 + i * 20, 174, 5, col);
+  }
+}
+
+void showCardWaitingScreen(bool fullRedraw) {
+  if (fullRedraw) {
+    tft.fillScreen(KORA_WHITE);
+    drawTopBar("Card Payment");
+
+    drawContactlessCardIcon(112, 46, 96, 58, KORA_FOREST, KORA_MINT_ACCENT);
+
+    tft.setTextSize(2);
+    tft.setTextColor(KORA_TEXT);
+    tft.setCursor(80, 116);
+    tft.print("Tap your card");
+
+    tft.setTextSize(1);
+    tft.setTextColor(KORA_MUTED);
+    tft.setCursor(44, 138);
+    tft.print("Tap your card to complete KES " + String(orderAmountKES) + " payment");
+
+    // Keypad UID fallback box for non-RFID testing / manual entry
+    tft.fillRoundRect(50, 154, 220, 32, 6, KORA_BG);
+    tft.drawRoundRect(50, 154, 220, 32, 6, KORA_BORDER);
+
+    drawPillButton(16, 198, 90, 28, "* Cancel", false);
+    drawPillButton(204, 198, 100, 28, "# Verify UID", true);
+  }
+
+  tft.fillRect(58, 160, 204, 20, KORA_BG);
+  tft.setTextSize(2);
+  tft.setCursor(64, 163);
+  if (cardUid.length() == 0) {
+    tft.setTextColor(KORA_MUTED);
+    tft.setTextSize(1);
+    tft.setCursor(70, 166);
+    tft.print("Or key Card UID + press #");
+  } else {
+    tft.setTextColor(KORA_FOREST);
+    tft.print(cardUid);
+  }
+}
+
+// =====================================================================
+// SAFETY READY PROMPT BEFORE OPENING NOZZLE
+// =====================================================================
+void showReadyToPourScreen() {
+  tft.fillScreen(KORA_WHITE);
+  drawTopBar("Ready to Dispense");
+
+  drawCheckmarkCircle(160, 68, 22, KORA_MINT_BG, KORA_FOREST);
+
+  tft.setTextSize(2);
+  tft.setTextColor(KORA_FOREST);
+  tft.setCursor(58, 102);
+  tft.print("Payment Verified!");
+
+  tft.setTextSize(1);
+  tft.setTextColor(KORA_TEXT);
+  tft.setCursor(46, 128);
+  tft.print("Place your bottle under the milk nozzle.");
+
+  tft.fillRoundRect(30, 150, 260, 34, 6, KORA_MINT_BG);
+  tft.setTextSize(2);
+  tft.setTextColor(KORA_FOREST_DARK);
+  String vStr = formatNumberWithCommas((long)dispenseVolumeML) + " ML Ready";
+  int16_t vx = (320 - (int)vStr.length() * 12) / 2;
+  tft.setCursor(max(36, (int)vx), 159);
+  tft.print(vStr);
+
+  drawPillButton(60, 196, 200, 32, "PRESS # TO DISPENSE MILK", true);
+}
+
+// =====================================================================
+// SCREEN 6 – DISPENSING MILK (Animated Bottle + Real-Time Progress)
+// =====================================================================
+void drawDispensingScreenShell(const char* heading) {
+  tft.fillScreen(KORA_WHITE);
+  drawTopBar("Dispensing");
+
+  tft.setTextSize(2);
+  tft.setTextColor(KORA_TEXT);
+  tft.setCursor(14, 38);
+  tft.print(heading);
+
+  // Left Transparent Glass Milk Bottle Frame (x=22..94, y=68..214)
+  tft.fillRoundRect(44, 66, 28, 8, 2, KORA_FOREST);     // Nozzle / Cap Rim
+  tft.drawRoundRect(24, 92, 68, 124, 10, KORA_FOREST);  // Bottle Outer Wall
+  tft.drawRoundRect(25, 93, 66, 122, 9, KORA_BORDER);   // Bottle Inner Glass
+
+  // Right Progress Bar Track
+  tft.fillRoundRect(112, 166, 192, 22, 6, KORA_MINT_BG);
+  tft.drawRoundRect(112, 166, 192, 22, 6, KORA_BORDER);
+}
+
+void updateDispensingScreenLive(float currentML, float targetML, uint8_t streamPhase) {
+  float pct = (targetML > 0) ? constrain((currentML / targetML) * 100.0f, 0.0f, 100.0f) : 50.0f;
+
+  // 1. Animated Milk Stream Flowing from Nozzle into Bottle
+  int bottleInnerX = 28;
+  int bottleInnerW = 60;
+  int bottleBottomY = 212;
+  int maxFillH = 112;
+  int fillH = (int)((pct / 100.0f) * maxFillH);
+
+  // Animated milk stream column from nozzle down to milk surface
+  int surfaceY = bottleBottomY - fillH;
+  if (surfaceY > 75) {
+    tft.fillRect(54, 75, 8, surfaceY - 75, KORA_MINT_BG);
+    // Animated droplets along stream
+    int dropY = 78 + (streamPhase * 9) % max(10, surfaceY - 80);
+    tft.fillCircle(58, dropY, 3, KORA_MINT_ACCENT);
+  }
+
+  // Rising milk level inside transparent bottle
+  if (fillH > 2) {
+    tft.fillRoundRect(bottleInnerX, surfaceY, bottleInnerW, fillH, 5, KORA_MINT_BG);
+    // Subtle milk wave highlight at surface
+    tft.drawFastHLine(bottleInnerX + 2, surfaceY, bottleInnerW - 4, KORA_MINT_ACCENT);
+  }
+
+  // 2. Large Percentage Completion Readout
+  tft.fillRect(112, 74, 194, 42, KORA_WHITE);
+  tft.setTextSize(4);
+  tft.setTextColor(KORA_FOREST);
+  tft.setCursor(112, 78);
+  if (targetML > 0) {
+    tft.print((int)pct);
+    tft.print("%");
+  } else {
+    tft.setTextSize(2);
+    tft.print("FLUSHING");
+  }
+
+  // 3. Dispensed / Requested ML Counter ("650 ML / 1,000 ML")
+  tft.fillRect(112, 126, 198, 28, KORA_WHITE);
+  tft.setTextSize(2);
+  tft.setTextColor(KORA_TEXT);
+  tft.setCursor(112, 130);
+  tft.print(formatNumberWithCommas((long)currentML));
+  tft.print(" ML");
+
+  if (targetML > 0) {
+    tft.setTextSize(1);
+    tft.setTextColor(KORA_MUTED);
+    tft.setCursor(112, 150);
+    tft.print("of " + formatNumberWithCommas((long)targetML) + " ML requested");
+  }
+
+  // 4. Horizontal Smooth Progress Bar Fill
+  int barFillW = (int)((pct / 100.0f) * 188.0f);
+  if (barFillW > 2) {
+    tft.fillRoundRect(114, 168, barFillW, 18, 4, KORA_FOREST);
+  }
+}
+
+// =====================================================================
+// SCREEN 7 – THANK YOU & LOYALTY REWARDS (State 7)
+// =====================================================================
+void showThankYouScreen() {
+  tft.fillScreen(KORA_WHITE);
+  drawTopBar("Receipt");
+
+  // Subtle Floating Celebration Stars + Checkmark
+  drawStarIcon(52, 42, KORA_GOLD);
+  drawStarIcon(248, 46, KORA_GOLD);
+  tft.fillCircle(94, 52, 3, KORA_MINT_ACCENT);
+  tft.fillCircle(224, 56, 3, KORA_MINT_ACCENT);
+  drawCheckmarkCircle(160, 56, 18, KORA_FOREST, KORA_WHITE);
+
+  tft.setTextSize(1);
+  tft.setTextColor(KORA_FOREST);
+  tft.setCursor(62, 82);
+  tft.print("Thank you for choosing KORA!");
+
+  tft.setTextColor(KORA_MUTED);
+  tft.setCursor(94, 95);
+  tft.print("Enjoy your fresh milk.");
+
+  // Transaction Summary Card
+  tft.fillRoundRect(16, 110, 288, 52, 7, KORA_BG);
+  tft.drawRoundRect(16, 110, 288, 52, 7, KORA_BORDER);
+
+  tft.setTextColor(KORA_MUTED);
+  tft.setCursor(28, 120);
+  tft.print("QUANTITY");
+  tft.setCursor(132, 120);
+  tft.print("PAID");
+  tft.setCursor(220, 120);
+  tft.print("POINTS");
+
+  tft.setTextSize(2);
+  tft.setTextColor(KORA_TEXT);
+  tft.setCursor(28, 136);
+  tft.print(String((int)dispensedML) + "mL");
+
+  tft.setTextColor(KORA_FOREST);
+  tft.setCursor(124, 136);
+  tft.print("KES " + String(orderAmountKES));
+
+  tft.setTextColor(KORA_GOLD);
+  tft.setCursor(224, 136);
+  tft.print("+" + String(estimatedPtsEarned));
+
+  // Visually Prominent Rewards Celebration Banner
+  tft.fillRoundRect(16, 170, 288, 56, 8, KORA_FOREST);
+  tft.setTextSize(2);
+  tft.setTextColor(KORA_WHITE);
+  String earnStr = "EARNED " + String(estimatedPtsEarned) + " POINTS!";
+  int16_t ex = (320 - (int)earnStr.length() * 12) / 2;
+  tft.setCursor(max(24, (int)ex), 180);
+  tft.print(earnStr);
+
+  tft.setTextSize(1);
+  tft.setTextColor(KORA_MINT_BG);
+  int updatedBal = availablePoints + estimatedPtsEarned;
+  String balStr = "Updated Loyalty Balance: " + String(updatedBal) + " Pts";
+  int16_t bx = (320 - (int)balStr.length() * 6) / 2;
+  tft.setCursor(max(24, (int)bx), 206);
+  tft.print(balStr);
+}
+
+// =====================================================================
+// LOYALTY JOURNEY SCREENS (L1 – L5)
+// =====================================================================
+
+// Screen L1 – Identify Customer (State 20)
+void showLoyaltyIdentifyScreen(bool fullRedraw) {
+  if (fullRedraw) {
+    tft.fillScreen(KORA_BG);
+    drawTopBar("KORA Rewards");
+
+    tft.setTextSize(2);
+    tft.setTextColor(KORA_TEXT);
+    tft.setCursor(16, 38);
+    tft.print("Welcome back!");
+
+    // Loyalty Card Illustration on Left
+    drawContactlessCardIcon(16, 66, 92, 58, KORA_FOREST, KORA_MINT_ACCENT);
+    tft.setTextSize(1);
+    tft.setTextColor(KORA_WHITE);
+    tft.setCursor(26, 108);
+    tft.print("KORA REWARDS");
+
+    tft.setTextColor(KORA_MUTED);
+    tft.setCursor(118, 70);
+    tft.print("Tap your KORA loyalty");
+    tft.setCursor(118, 82);
+    tft.print("card or enter phone:");
+
+    // Phone Identification Input Box
+    tft.fillRoundRect(16, 134, 288, 48, 8, KORA_WHITE);
+    tft.drawRoundRect(16, 134, 288, 48, 8, KORA_FOREST);
+
+    drawPillButton(16, 196, 92, 30, "* Back Home", false);
+    drawPillButton(116, 196, 70, 30, "C Clear", false);
+    drawPillButton(194, 196, 110, 30, "# Continue ->", true);
+  }
+
+  tft.fillRect(24, 142, 272, 32, KORA_WHITE);
+  tft.setTextSize(2);
+  if (phoneNumber.length() == 0) {
+    tft.setTextColor(KORA_MUTED);
+    tft.setCursor(28, 150);
+    tft.print("Phone: 07________");
+  } else {
+    tft.setTextColor(KORA_TEXT);
+    tft.setCursor(28, 150);
+    tft.print(phoneNumber);
+  }
+}
+
+// Screen L2 – Loyalty Dashboard (State 22)
+void showLoyaltyDashboard() {
+  tft.fillScreen(KORA_BG);
+  drawTopBar("Loyalty Dashboard");
+
+  tft.setTextSize(1);
+  tft.setTextColor(KORA_FOREST);
+  tft.setCursor(14, 38);
+  tft.print("Hello, " + customerName.substring(0, 18) + "!");
+
+  // Hero Available Points Card
+  tft.fillRoundRect(12, 52, 152, 86, 8, KORA_FOREST);
+  tft.setTextColor(KORA_MINT_BG);
+  tft.setCursor(22, 62);
+  tft.print("AVAILABLE POINTS");
+
+  tft.setTextSize(3);
+  tft.setTextColor(KORA_WHITE);
+  tft.setCursor(22, 80);
+  tft.print(availablePoints);
+
+  tft.setTextSize(1);
+  tft.setTextColor(KORA_MINT_BG);
+  tft.setCursor(22, 116);
+  tft.print("Worth ~" + String((int)round(availableLitres * 1000)) + " ML Milk");
+
+  // Right Metrics Stack (Total Earned, Redeemed, KES Value)
+  tft.fillRoundRect(172, 52, 136, 86, 8, KORA_WHITE);
+  tft.drawRoundRect(172, 52, 136, 86, 8, KORA_BORDER);
+
+  tft.setTextColor(KORA_MUTED);
+  tft.setCursor(182, 62);
+  tft.print("Earned:   ");
+  tft.setTextColor(KORA_TEXT);
+  tft.print(String(max(availablePoints, totalPtsEarned)) + " pts");
+
+  tft.setTextColor(KORA_MUTED);
+  tft.setCursor(182, 86);
+  tft.print("Redeemed: ");
+  tft.setTextColor(KORA_TEXT);
+  tft.print(String(totalPtsRedeemed) + " pts");
+
+  tft.drawFastHLine(182, 104, 116, KORA_BORDER);
+  tft.setTextColor(KORA_FOREST);
+  tft.setCursor(182, 114);
+  tft.print("Value: KES " + String((int)(availablePoints * pointValueKes)));
+
+  // Actions
+  drawPillButton(12, 150, 296, 36, "PRESS # OR 1 TO REDEEM MILK POINTS", true);
+  drawPillButton(12, 196, 130, 30, "* Back to Welcome", false);
+}
+
+// Screen L3 – Redeem Points (State 23)
+void showRedeemPointsScreen(bool fullRedraw) {
+  int pts = pointsToRedeem.toInt();
+  float kesEq = pts * pointValueKes;
+  int mlEq = (pricePerLitre > 0) ? (int)round((kesEq / pricePerLitre) * 1000.0f) : 0;
+
+  if (fullRedraw) {
+    tft.fillScreen(KORA_BG);
+    drawTopBar("Redeem Points");
+
+    tft.fillRoundRect(12, 38, 296, 24, 5, KORA_MINT_BG);
+    tft.setTextSize(1);
+    tft.setTextColor(KORA_FOREST_DARK);
+    tft.setCursor(20, 46);
+    tft.print("Available Balance: " + String(availablePoints) + " Points (" + String(availableLitres, 1) + " L)");
+
+    tft.setTextColor(KORA_TEXT);
+    tft.setCursor(14, 72);
+    tft.print("Enter points to redeem:");
+
+    tft.fillRoundRect(14, 86, 292, 50, 8, KORA_WHITE);
+    tft.drawRoundRect(14, 86, 292, 50, 8, KORA_FOREST);
+
+    drawPillButton(14, 198, 90, 30, "* Cancel", false);
+    drawPillButton(112, 198, 74, 30, "C Delete", false);
+    drawPillButton(194, 198, 112, 30, "# Continue ->", true);
+  }
+
+  tft.fillRect(22, 94, 276, 34, KORA_WHITE);
+  tft.setTextSize(3);
+  tft.setTextColor(KORA_TEXT);
+  tft.setCursor(26, 100);
+  tft.print(pointsToRedeem.length() > 0 ? pointsToRedeem : "0");
+  tft.setTextSize(1);
+  tft.setTextColor(KORA_FOREST);
+  tft.print(" PTS");
+
+  // Live Equivalent Milk Quantity Summary
+  tft.fillRoundRect(14, 146, 292, 40, 6, KORA_WHITE);
+  tft.drawRoundRect(14, 146, 292, 40, 6, KORA_BORDER);
+  tft.setTextSize(1);
+  tft.setTextColor(KORA_MUTED);
+  tft.setCursor(24, 155);
+  tft.print("EQUIVALENT MILK REWARD:");
+  tft.setTextSize(2);
+  tft.setTextColor(KORA_FOREST);
+  tft.setCursor(24, 167);
+  tft.print(formatNumberWithCommas(mlEq) + " ML  (KES " + String((int)kesEq) + ")");
+}
+
+// Screen L4 – Redemption Confirmation (State 24)
+void showRedeemConfirmScreen() {
+  int pts = pointsToRedeem.toInt();
+  float kesEq = pts * pointValueKes;
+  int mlEq = (pricePerLitre > 0) ? (int)round((kesEq / pricePerLitre) * 1000.0f) : 0;
+  int remPts = max(0, availablePoints - pts);
+
+  tft.fillScreen(KORA_BG);
+  drawTopBar("Confirm Redemption");
+
+  tft.setTextSize(2);
+  tft.setTextColor(KORA_TEXT);
+  tft.setCursor(14, 38);
+  tft.print("Redemption Summary");
+
+  tft.fillRoundRect(14, 62, 292, 124, 8, KORA_WHITE);
+  tft.drawRoundRect(14, 62, 292, 124, 8, KORA_BORDER);
+
+  tft.setTextSize(1);
+  tft.setTextColor(KORA_MUTED);
+  tft.setCursor(28, 76);
+  tft.print("Points Being Used:");
+  tft.setTextSize(2);
+  tft.setTextColor(KORA_GOLD);
+  tft.setCursor(186, 72);
+  tft.print(String(pts) + " Pts");
+
+  tft.drawFastHLine(28, 98, 264, KORA_BORDER);
+
+  tft.setTextSize(1);
+  tft.setTextColor(KORA_MUTED);
+  tft.setCursor(28, 110);
+  tft.print("Milk Quantity:");
+  tft.setTextSize(2);
+  tft.setTextColor(KORA_FOREST);
+  tft.setCursor(186, 106);
+  tft.print(String(mlEq) + " ML");
+
+  tft.drawFastHLine(28, 132, 264, KORA_BORDER);
+
+  tft.setTextSize(1);
+  tft.setTextColor(KORA_MUTED);
+  tft.setCursor(28, 148);
+  tft.print("Remaining Balance:");
+  tft.setTextSize(2);
+  tft.setTextColor(KORA_TEXT);
+  tft.setCursor(186, 144);
+  tft.print(String(remPts) + " Pts");
+
+  drawPillButton(14, 198, 114, 30, "1: Edit Points", false);
+  drawPillButton(136, 198, 170, 30, "#: Confirm & Verify", true);
+}
+
+// SMS OTP Verification Screen for Secure Point Redemption (State 25)
+void showOtpInputScreen(bool fullRedraw) {
+  if (fullRedraw) {
+    tft.fillScreen(KORA_BG);
+    drawTopBar("Security Code");
+
+    tft.setTextSize(2);
+    tft.setTextColor(KORA_TEXT);
+    tft.setCursor(16, 42);
+    tft.print("Enter 4-Digit SMS Code");
+
+    tft.setTextSize(1);
+    tft.setTextColor(KORA_MUTED);
+    tft.setCursor(16, 66);
+    tft.print("Sent to your phone to authorize points.");
+
+    tft.fillRoundRect(40, 92, 240, 56, 8, KORA_WHITE);
+    tft.drawRoundRect(40, 92, 240, 56, 8, KORA_FOREST);
+
+    drawPillButton(16, 198, 96, 30, "* Cancel", false);
+    drawPillButton(194, 198, 110, 30, "# Verify OTP", true);
+  }
+
+  tft.fillRect(52, 102, 216, 36, KORA_WHITE);
+  tft.setTextSize(3);
+  tft.setTextColor(KORA_FOREST);
+  tft.setCursor(98, 109);
+  String padded = pointsOtpInput;
+  while (padded.length() < 4) padded += "_";
+  for (int i = 0; i < 4; i++) {
+    tft.print(padded[i]);
+    if (i < 3) tft.print(" ");
+  }
+}
+
+// Screen L5 – Redemption Successful (State 27)
+void showRedemptionSuccessScreen() {
+  tft.fillScreen(KORA_WHITE);
+  drawTopBar("Rewards Redeemed");
+
+  drawStarIcon(56, 44, KORA_GOLD);
+  drawStarIcon(244, 44, KORA_GOLD);
+  drawCheckmarkCircle(160, 58, 20, KORA_FOREST, KORA_WHITE);
+
+  tft.setTextSize(2);
+  tft.setTextColor(KORA_FOREST);
+  tft.setCursor(44, 86);
+  tft.print("Redemption Success!");
+
+  tft.fillRoundRect(18, 114, 284, 72, 8, KORA_MINT_BG);
+  tft.setTextSize(1);
+  tft.setTextColor(KORA_FOREST_DARK);
+
+  tft.setCursor(32, 126);
+  tft.print("Milk Dispensed:     " + formatNumberWithCommas((long)dispensedML) + " ML");
+  tft.setCursor(32, 146);
+  tft.print("Points Redeemed:    " + String(redeemedPtsUsed) + " Points");
+  tft.setCursor(32, 166);
+  tft.print("Updated Balance:    " + String(max(0, availablePoints)) + " Points");
+
+  tft.setTextColor(KORA_MUTED);
+  tft.setCursor(58, 204);
+  tft.print("Thank you for being a loyal KORA member!");
+}
+
+// Generic Clean Waiting / Alert Modal
+void showWaitingModal(const char* heading, const char* subtitle, bool fullRedraw) {
+  if (fullRedraw) {
+    tft.fillScreen(KORA_WHITE);
+    drawTopBar("Please Wait");
+
+    tft.fillRoundRect(24, 64, 272, 116, 10, KORA_BG);
+    tft.drawRoundRect(24, 64, 272, 116, 10, KORA_BORDER);
+
+    tft.setTextSize(2);
+    tft.setTextColor(KORA_FOREST);
+    int16_t hx = (320 - (int)strlen(heading) * 12) / 2;
+    tft.setCursor(max(32, (int)hx), 88);
+    tft.print(heading);
+
+    tft.setTextSize(1);
+    tft.setTextColor(KORA_MUTED);
+    int16_t sx = (320 - (int)strlen(subtitle) * 6) / 2;
+    tft.setCursor(max(32, (int)sx), 118);
+    tft.print(subtitle);
+  }
+
+  for (int i = 0; i < 4; i++) {
+    uint16_t c = (i == (animStep % 4)) ? KORA_FOREST : KORA_BORDER;
+    tft.fillCircle(130 + i * 20, 152, 5, c);
+  }
+}
+
+void showAlertModal(const char* title, const String& msg, bool isError) {
+  tft.fillScreen(KORA_WHITE);
+  drawTopBar("Notification");
+
+  uint16_t accent = isError ? KORA_ERROR : KORA_FOREST;
+  tft.fillRoundRect(20, 62, 280, 124, 10, KORA_BG);
+  tft.drawRoundRect(20, 62, 280, 124, 10, accent);
+
+  tft.setTextSize(2);
+  tft.setTextColor(accent);
+  tft.setCursor(36, 84);
+  tft.print(title);
+
+  tft.setTextSize(1);
+  tft.setTextColor(KORA_TEXT);
+  tft.setCursor(36, 118);
+  tft.print(msg.substring(0, 40));
+  if (msg.length() > 40) {
+    tft.setCursor(36, 132);
+    tft.print(msg.substring(40, 80));
+  }
+}
+
+// =====================================================================
+// OPERATOR ADMIN SCREENS (Hidden Shortcut: Press 'D' on Home Screen)
+// =====================================================================
+void showAdminPinScreen(bool fullRedraw) {
+  if (fullRedraw) {
+    tft.fillScreen(KORA_BG);
+    drawTopBar("Operator Access");
+
+    tft.setTextSize(2);
+    tft.setTextColor(KORA_TEXT);
+    tft.setCursor(20, 48);
+    tft.print("Operator Security PIN");
+
+    tft.fillRoundRect(40, 88, 240, 54, 8, KORA_WHITE);
+    tft.drawRoundRect(40, 88, 240, 54, 8, KORA_FOREST);
+
+    drawPillButton(20, 198, 96, 30, "* Exit", false);
+    drawPillButton(194, 198, 106, 30, "# Unlock", true);
+  }
+
+  tft.fillRect(50, 98, 220, 34, KORA_WHITE);
+  tft.setTextSize(3);
+  tft.setTextColor(KORA_FOREST);
+  tft.setCursor(104, 104);
+  String stars = "";
+  for (unsigned int i = 0; i < adminPinInput.length(); i++) stars += "* ";
+  if (stars.length() == 0) stars = "_ _ _ _";
+  tft.print(stars);
+}
+
+void showAdminMenu() {
+  tft.fillScreen(KORA_BG);
+  drawTopBar("Maintenance");
+
+  tft.setTextSize(1);
+  tft.setTextColor(KORA_MUTED);
+  tft.setCursor(14, 38);
+  tft.print("KORA OPERATOR CLEANING & DIAGNOSTICS:");
+
+  // 2x2 Clean Kiosk Cards
+  const char* titles[4] = { "1: FLUSH", "2: 5L CLEAN", "3: PULSE TEST", "4: NETWORK" };
+  const char* subs[4] = { "Continuous Rinse", "5,000 ML Auto", "500 ML Calibrate", "WiFi & 4G Info" };
+
+  for (int i = 0; i < 4; i++) {
+    int gx = (i % 2 == 0) ? 14 : 164;
+    int gy = (i < 2) ? 54 : 122;
+    tft.fillRoundRect(gx, gy, 142, 58, 7, KORA_WHITE);
+    tft.drawRoundRect(gx, gy, 142, 58, 7, KORA_FOREST);
+    tft.setTextSize(1);
+    tft.setTextColor(KORA_FOREST);
+    tft.setCursor(gx + 12, gy + 14);
+    tft.print(titles[i]);
+    tft.setTextColor(KORA_MUTED);
+    tft.setCursor(gx + 12, gy + 34);
+    tft.print(subs[i]);
+  }
+
+  drawPillButton(14, 196, 130, 30, "* Exit to Kiosk", false);
+}
+
+// =====================================================================
+// MQTT PUBLISHERS & INCOMING HANDLER
+// =====================================================================
+void publishStatus(String status) {
+  StaticJsonDocument<256> doc;
+  doc["transactionId"] = lastTx;
+  doc["status"] = status;
+  doc["machineId"] = MACHINE_ID;
+  doc["mlDispensed"] = (int)dispensedML;
+
+  String payload;
+  serializeJson(doc, payload);
+  client.publish(("atm/" + String(MACHINE_ID) + "/status").c_str(), payload.c_str());
+  Serial.println("STATUS: " + payload);
+}
+
+void sendPaymentRequest() {
+  StaticJsonDocument<256> doc;
+  lastTx = "TX-" + String((uint32_t)esp_random());
+  doc["transactionId"] = lastTx;
+  doc["phoneNumber"] = formatPhoneNumber(phoneNumber);
+  doc["amount"] = orderAmountKES;
+  doc["machineId"] = MACHINE_ID;
+
+  String payload;
+  serializeJson(doc, payload);
+  client.publish(("atm/" + String(MACHINE_ID) + "/payment-request").c_str(), payload.c_str());
+  Serial.println("M-PESA REQUEST: " + payload);
+}
+
+void sendPointsInquiry() {
+  StaticJsonDocument<256> doc;
+  doc["phoneNumber"] = formatPhoneNumber(phoneNumber);
+  doc["machineId"] = MACHINE_ID;
+
+  String payload;
+  serializeJson(doc, payload);
+  client.publish(("atm/" + String(MACHINE_ID) + "/points/inquiry").c_str(), payload.c_str());
+  Serial.println("POINTS INQUIRY: " + payload);
+}
+
+void sendPointsRedeem() {
+  StaticJsonDocument<256> doc;
+  doc["phoneNumber"] = formatPhoneNumber(phoneNumber);
+  doc["pointsToRedeem"] = pointsToRedeem.toInt();
+  doc["machineId"] = MACHINE_ID;
+
+  String payload;
+  serializeJson(doc, payload);
+  client.publish(("atm/" + String(MACHINE_ID) + "/points/redeem").c_str(), payload.c_str());
+  Serial.println("POINTS REDEEM: " + payload);
+}
+
+void sendPointsOtpVerify() {
+  StaticJsonDocument<256> doc;
+  doc["phoneNumber"] = formatPhoneNumber(phoneNumber);
+  doc["otpCode"] = pointsOtpInput;
+  doc["machineId"] = MACHINE_ID;
+
+  String payload;
+  serializeJson(doc, payload);
+  client.publish(("atm/" + String(MACHINE_ID) + "/points/verify-otp").c_str(), payload.c_str());
+  Serial.println("POINTS OTP VERIFY: " + payload);
+}
+
+void sendCashCardTap() {
+  StaticJsonDocument<256> doc;
+  doc["cardUid"] = cardUid;
+  doc["amount"] = orderAmountKES;
+  doc["machineId"] = MACHINE_ID;
+
+  String payload;
+  serializeJson(doc, payload);
+  client.publish(("atm/" + String(MACHINE_ID) + "/cash/tap").c_str(), payload.c_str());
+  Serial.println("CARD TAP: " + payload);
+}
+
+void callback(char* topic, byte* payload, unsigned int length) {
+  String msg = "";
+  for (unsigned int i = 0; i < length; i++) msg += (char)payload[i];
+  Serial.println("MQTT ARRIVAL: [" + String(topic) + "] " + msg);
+
+  StaticJsonDocument<512> doc;
+  if (deserializeJson(doc, msg)) return;
+
+  String t = String(topic);
+
+  // Remote Machine Config Sync (Dynamic KES / Litre update)
+  if (t == "atm/" + String(MACHINE_ID) + "/config") {
+    if (doc.containsKey("pricePerLitre")) {
+      pricePerLitre = doc["pricePerLitre"].as<float>();
+      if (state == 0) showWelcomeHome();
+    }
+    return;
+  }
+
+  // A. DISPENSE COMMAND (M-PESA, Card or Points Verified!)
+  if (t == "atm/" + String(MACHINE_ID) + "/command") {
+    String command = doc["command"] | "";
+    if (command == "DISPENSE") {
+      lastTx = doc["transactionId"].as<String>();
+      dispenseVolumeML = doc["amount"].as<float>();
+
+      // beep(250);
+      lastActivityTime = millis();
+      state = 59;  // Safety nozzle prompt before opening solenoid
+      showReadyToPourScreen();
+    }
+  }
+
+  // B. LOYALTY POINTS RESPONSE
+
+  // B. LOYALTY POINTS RESPONSE
+  else if (t == "atm/" + String(MACHINE_ID) + "/points/response") {
+
+    Serial.printf(
+      "[MQTT] Loyalty response received. Current state: %d\n",
+      state);
+
+    // Only process responses when a loyalty request is active.
+    if (state != 21 && state != 26) {
+      Serial.println("[MQTT] Ignoring unrelated loyalty response.");
+      return;
+    }
+
+    bool success = doc["success"] | false;
+
+    if (!success) {
+      String errorMsg = doc["error"] | "Unable to process loyalty request.";
+
+      Serial.println("[MQTT] Loyalty request failed.");
+
+      showAlertModal("Rewards Notice", errorMsg, true);
+      delay(3000);
+
+      // Only return home if the failed response belongs
+      // to the active loyalty transaction.
+      if (state == 21 || state == 26) {
+        resetToHome();
+      }
+
+      return;
+    }
+
+    if (state == 21) {
+
+      availablePoints = doc["pointsBalance"] | 0;
+      availableLitres = doc["litresAvailable"] | 0.0;
+
+      if (doc.containsKey("pricePerLitre")) {
+        pricePerLitre = doc["pricePerLitre"].as<float>();
+      }
+
+      customerName = doc["firstName"].as<String>();
+
+      if (customerName.length() == 0) {
+        customerName = doc["customerName"] | "KORA Member";
+      }
+
+      totalPtsEarned = doc["totalPointsEarned"] | availablePoints;
+      totalPtsRedeemed = doc["totalPointsRedeemed"] | 0;
+
+      if (loyaltyDirectRedeem && availablePoints > 0) {
+        state = 23;
+        pointsToRedeem = "";
+        showRedeemPointsScreen(true);
+      } else {
+        state = 22;
+        showLoyaltyDashboard();
+      }
+
+    } else if (state == 26) {
+
+      String status = doc["status"] | "";
+
+      if (status == "OTP_SENT") {
+        state = 25;
+        pointsOtpInput = "";
+        lastActivityTime = millis();
+        showOtpInputScreen(true);
+
+      } else if (status == "DISPENSING") {
+        redeemedPtsUsed = doc["pointsRedeemed"] | pointsToRedeem.toInt();
+
+        availablePoints = doc["remainingPoints"] | max(0, availablePoints - redeemedPtsUsed);
+
+        isRedemptionPour = true;
+      }
+    }
+  }
+
+  // C. CONTACTLESS CARD RESPONSE
+  else if (t == "atm/" + String(MACHINE_ID) + "/card/response") {
+    if (state != 53) {
+      Serial.printf(
+        "[MQTT] Ignoring stale card response. Current state: %d\n",
+        state);
+      return;
+    }
+    bool success = doc["success"] | false;
+    if (!success) {
+      String errorMsg = doc["error"] | "Card declined or insufficient balance.";
+      //beep(500);
+      showAlertModal("Card Declined", errorMsg, true);
+      delay(3000);
+      Serial.println("[RESET SOURCE] MQTT CARD RESPONSE");
+      resetToHome();
+      return;
+    }
+
+    // Verified Card Tap -> Prompt container safety start
+    if (doc.containsKey("mlDispensed")) {
+      dispenseVolumeML = doc["mlDispensed"].as<float>();
+    }
+    //beep(200);
+    state = 59;
+    lastActivityTime = millis();
+    showReadyToPourScreen();
+  }
+}
+
+// =====================================================================
+// DUAL NETWORK (WIFI + EG915 CELLULAR)
+// =====================================================================
+bool connectWiFi() {
+  Serial.println(">>> Connecting to WiFi: " + String(WIFI_SSID));
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+
+  unsigned long start = millis();
+  while (WiFi.status() != WL_CONNECTED && millis() - start < WIFI_CONNECT_TIMEOUT_MS) {
+    delay(350);
+    Serial.print(".");
+  }
+  Serial.println();
+
+  wifiOK = (WiFi.status() == WL_CONNECTED);
+  return wifiOK;
+}
+
+bool connectGSM() {
+  Serial.println("Starting EG915 Cellular Modem...");
+  EG915.begin(115200, SERIAL_8N1, GSM_RX, GSM_TX);
+  delay(300);
+
+  if (!modem.testAT(2000)) return false;
+
+  int csq = modem.getSignalQuality();
+  if (csq >= 0 && csq <= 31) {
+    gsmRSSI = csq;
+    gsmPercent = (csq * 100) / 31;
+  }
+
+  unsigned long start = millis();
+  while (!modem.isNetworkConnected() && millis() - start < 12000) delay(500);
+  if (!modem.isNetworkConnected()) return false;
+
+  if (!modem.isGprsConnected()) {
+    if (!modem.gprsConnect(apn, user, pass)) return false;
+  }
+
+  csq = modem.getSignalQuality();
+  if (csq >= 0 && csq <= 31) {
+    gsmRSSI = csq;
+    gsmPercent = (csq * 100) / 31;
+  }
+
+  gsmOK = true;
+  return true;
+}
+
+bool connectMQTT() {
+  if (WiFi.status() == WL_CONNECTED) {
+    if (activeNetwork != NET_WIFI) {
+      client.setClient(wifiClient);
+      activeNetwork = NET_WIFI;
+    }
+  } else if (modem.isNetworkConnected() && modem.isGprsConnected()) {
+    if (activeNetwork != NET_GSM) {
+      client.setClient(gsmClient);
+      activeNetwork = NET_GSM;
+    }
+  } else {
+    activeNetwork = NET_NONE;
+    return false;
+  }
+
+  client.setServer(mqtt_server, mqtt_port);
+  client.setCallback(callback);
+  if (client.connected()) return true;
+
+  String clientId = String(MACHINE_ID) + "_" + String((uint32_t)ESP.getEfuseMac());
+  bool ok = client.connect(clientId.c_str());
+  if (ok) {
+    client.subscribe(("atm/" + String(MACHINE_ID) + "/command").c_str());
+    client.subscribe(("atm/" + String(MACHINE_ID) + "/config").c_str());
+    client.subscribe(("atm/" + String(MACHINE_ID) + "/points/response").c_str());
+    client.subscribe(("atm/" + String(MACHINE_ID) + "/card/response").c_str());
+  }
+  drawSignalIndicator();
+  return ok;
+}
+
+void refreshSignalHeader() {
+  unsigned long now = millis();
+  if (now - lastSignalCheck < SIGNAL_INTERVAL) return;
+  lastSignalCheck = now;
+
+  if (activeNetwork == NET_WIFI) {
+    drawSignalIndicator();
+  } else if (activeNetwork != NET_GSM || !client.connected()) {
+    int csq = modem.getSignalQuality();
+    if (csq >= 0 && csq <= 31) {
+      gsmRSSI = csq;
+      gsmPercent = (csq * 100) / 31;
+    } else {
+      gsmRSSI = 99;
+      gsmPercent = -1;
+    }
+    drawSignalIndicator();
+  }
+}
+
+// =====================================================================
+// DISPENSE & CLEANING ENGINE
+// =====================================================================
+void dispense() {
+  drawDispensingScreenShell("Preparing your fresh milk");
+  updateDispensingScreenLive(0.0, dispenseVolumeML, 0);
+
+  pulseCount = 0;
+  dispensedML = 0.0;
+  setPumpRelays(true);
+
+  unsigned long lastDispenseSerialLog = 0;
+  unsigned long lastUiRefresh = 0;
+  uint8_t streamTick = 0;
+
+  while (dispensedML < dispenseVolumeML) {
+    client.loop();
+    dispensedML = pulseCount * mlPerPulse;
+
+    if (millis() - lastDispenseSerialLog >= 250) {
+      lastDispenseSerialLog = millis();
+      Serial.printf("[PULSE DETECTED] Pulses: %ld | Dispensed: %d / %d mL\n",
+                    pulseCount, (int)dispensedML, (int)dispenseVolumeML);
+    }
+
+    if (millis() - lastUiRefresh >= 110) {
+      lastUiRefresh = millis();
+      streamTick++;
+      updateDispensingScreenLive(dispensedML, dispenseVolumeML, streamTick);
+    }
+
+    delay(35);
+  }
+
+  setPumpRelays(false);
+  updateDispensingScreenLive(dispensedML, dispenseVolumeML, streamTick);
+
+  //beep(250);
+  publishStatus("COMPLETED");
+
+  // Transition to Screen 7 (Thank You & Loyalty) or Screen L5 (Redemption Success)
+  if (isRedemptionPour) {
+    state = 27;
+    showRedemptionSuccessScreen();
+  } else {
+    state = 7;
+    showThankYouScreen();
+  }
+
+  delay(4500);
+  resetToHome();
+}
+
+void startCleaning(float volumeTargetML = 0.0) {
+  cleaningVolumeTarget = volumeTargetML;
+  isCleaningActive = true;
+  pulseCount = 0;
+  dispensedML = 0.0;
+  state = 92;
+
+  setPumpRelays(true);
+  //beep(150);
+
+  drawDispensingScreenShell(volumeTargetML > 0 ? "Line Calibration Clean" : "Continuous Line Flush");
+  updateDispensingScreenLive(0.0, cleaningVolumeTarget, 0);
+}
+
+void stopCleaning() {
+  setPumpRelays(false);
+  isCleaningActive = false;
+  //beep(300);
+
+  showAlertModal("Flush Complete", "Flushed " + String((int)dispensedML) + " ML through line.", false);
+  delay(2200);
+
+  state = 91;
+  showAdminMenu();
+}
+
+void resetToHome() {
+  Serial.println("\n========== RESET TO HOME CALLED ==========");
+  Serial.printf("Previous state: %d\n", state);
+  Serial.printf("Time: %lu ms\n", millis());
+  Serial.println("==========================================");
+  setPumpRelays(false);
+  isCleaningActive = false;
+  isRedemptionPour = false;
+  loyaltyDirectRedeem = false;
+
+  state = 0;
+  rawOrderInput = "";
+  orderAmountKES = 0;
+  dispenseVolumeML = 0.0;
+  dispensedML = 0.0;
+  estimatedPtsEarned = 0;
+  phoneNumber = "";
+  pointsToRedeem = "";
+  pointsOtpInput = "";
+  redeemedPtsUsed = 0;
+  cardUid = "";
+  adminPinInput = "";
+  lastTx = "";
+
+  showWelcomeHome();
+}
+
+// PN532 I2C scan for card payment. The reader is only polled in
+// payment state 52, so ordinary keypad navigation is unaffected.
+void checkRfidReader() {
+  if (!pn532Ready || state != 52) {
+    pn532CardLatched = false;
+    return;
+  }
+
+  unsigned long now = millis();
+  if (now - lastPn532Poll < PN532_POLL_INTERVAL_MS) return;
+  lastPn532Poll = now;
+
+  uint8_t uid[7];
+  uint8_t uidLength = 0;
+
+  // Short timeout keeps the main loop and keypad responsive.
+  bool found = nfc.readPassiveTargetID(
+    PN532_MIFARE_ISO14443A,
+    uid,
+    &uidLength,
+    50);
+
+  if (!found) {
+    pn532CardLatched = false;
+    return;
+  }
+
+  // Prevent repeated payment requests while the same card is held
+  // against the reader.
+  if (pn532CardLatched) return;
+  pn532CardLatched = true;
+
+  lastActivityTime = millis();
+  cardUid = "";
+
+  for (uint8_t i = 0; i < uidLength; i++) {
+    if (uid[i] < 0x10) cardUid += "0";
+    cardUid += String(uid[i], HEX);
+  }
+  cardUid.toUpperCase();
+
+  //beep(80);
+  Serial.println("PN532 CARD TAPPED: " + cardUid);
+
+  if (state == 52) {
+    isRedemptionPour = false;
+    state = 53;
+    showWaitingModal("Verifying Card", "Authorizing contactless payment...", true);
+    sendCashCardTap();
+  }
+}
+
+// KORA KIOSK USER JOURNEY CONTROLLER
+// =====================================================================
+void handleUser(char key) {
+  //beep(25);
+  lastActivityTime = millis();
+
+  // Active Cleaning Stop
+  if (state == 92) {
+    if (key == '*' || key == '#') stopCleaning();
+    return;
+  }
+
+  // Global Cancel / Home on '*'
+  if (key == '*') {
+    Serial.println("[DEBUG] CANCEL KEY RECEIVED - RETURNING HOME");
+    Serial.printf("[DEBUG] Previous state: %d\n", state);
+
+    resetToHome();
+    return;
+  }
+
+  // ---------------- SCREEN 1: WELCOME HOME (State 0) ----------------
+  if (state == 0) {
+    Serial.printf("[HOME] Received key: %c\n", key);
+
+    if (key == '1') {
+      Serial.println("[HOME] Selecting BUY MILK");
+
+      state = 2;
+      inputByML = false;
+      rawOrderInput = "";
+
+      Serial.printf("[STATE CHANGE] New state: %d\n", state);
+
+      showOrderInputScreen(true);
+    } else if (key == '2') {
+      Serial.println("[HOME] Selecting CHECK MY POINTS");
+
+      loyaltyDirectRedeem = false;
+      phoneNumber = "";
+
+      state = 20;
+
+      Serial.printf("[STATE CHANGE] New state: %d\n", state);
+
+      showLoyaltyIdentifyScreen(true);
+    } else if (key == '3') {
+      Serial.println("[HOME] Selecting REDEEM MY POINTS");
+
+      loyaltyDirectRedeem = true;
+      phoneNumber = "";
+
+      state = 20;
+
+      Serial.printf("[STATE CHANGE] New state: %d\n", state);
+
+      showLoyaltyIdentifyScreen(true);
+    } else if (key == 'D') {
+      state = 90;
+      adminPinInput = "";
+
+      Serial.println("[STATE CHANGE] New state: 90");
+
+      showAdminPinScreen(true);
+    }
+
+    return;
+  }
+
+  // ---------------- SCREEN 2: ENTER AMOUNT OR QUANTITY (State 2) ----------------
+  if (state == 2) {
+    if (key == 'A' || key == 'B')  // Toggle KES <-> ML Input Mode
+    {
+      inputByML = !inputByML;
+      rawOrderInput = "";
+      showOrderInputScreen(false);
+      return;
+    }
+    if (key == 'C')  // Delete / Backspace
+    {
+      if (rawOrderInput.length() > 0) {
+        rawOrderInput.remove(rawOrderInput.length() - 1);
+        showOrderInputScreen(false);
+      }
+      return;
+    }
+    if (key == '#')  // Continue to Order Summary
+    {
+      computeOrderTotals();
+      if (orderAmountKES > 0 && dispenseVolumeML >= 50) {
+        state = 3;
+        showConfirmOrderScreen();
+      }
+      return;
+    }
+    if (isDigit(key) && rawOrderInput.length() < 5) {
+      if (rawOrderInput == "0") rawOrderInput = "";
+      rawOrderInput += key;
+      showOrderInputScreen(false);
+    }
+    return;
+  }
+
+  // ---------------- SCREEN 3: CONFIRM YOUR ORDER (State 3) ----------------
+  if (state == 3) {
+    if (key == '1' || key == 'C')  // Edit Order
+    {
+      state = 2;
+      showOrderInputScreen(true);
+    } else if (key == '#')  // Confirm & Continue -> Select Payment Method
+    {
+      state = 4;
+      showSelectPaymentMethod();
+    }
+    return;
+  }
+
+  // ---------------- SCREEN 4: SELECT PAYMENT METHOD (State 4) ----------------
+  if (state == 4) {
+    if (key == '1')  // M-PESA
+    {
+      state = 41;
+      phoneNumber = "";
+      showMpesaPhoneScreen(true);
+    } else if (key == '2')  // CONTACTLESS CARD
+    {
+      state = 52;
+      cardUid = "";
+      showCardWaitingScreen(true);
+    }
+    return;
+  }
+
+  // ---------------- SCREEN 4B: M-PESA PHONE INPUT (State 41) ----------------
+  if (state == 41) {
+    if (key == 'C') {
+      if (phoneNumber.length() > 0) {
+        phoneNumber.remove(phoneNumber.length() - 1);
+        showMpesaPhoneScreen(false);
+      }
+      return;
+    }
+    if (key == '#') {
+      if (phoneNumber.length() >= 9) {
+        isRedemptionPour = false;
+        sendPaymentRequest();
+        state = 51;
+        animStep = 0;
+        showMpesaWaitingScreen(true);
+      }
+      return;
+    }
+    if (isDigit(key) && phoneNumber.length() < 12) {
+      phoneNumber += key;
+      showMpesaPhoneScreen(false);
+    }
+    return;
+  }
+
+  // ---------------- SCREEN 5B: CARD TAP / MANUAL UID (State 52) ----------------
+  if (state == 52) {
+    if (key == 'C' && cardUid.length() > 0) {
+      cardUid.remove(cardUid.length() - 1);
+      showCardWaitingScreen(false);
+      return;
+    }
+    if (key == '#' && cardUid.length() > 0) {
+      isRedemptionPour = false;
+      state = 53;
+      showWaitingModal("Verifying Card", "Authorizing contactless payment...", true);
+      sendCashCardTap();
+      return;
+    }
+    if (cardUid.length() < 14 && (isDigit(key) || (key >= 'A' && key <= 'D'))) {
+      cardUid += key;
+      showCardWaitingScreen(false);
+    }
+    return;
+  }
+
+  // ---------------- SAFETY CONTAINER CONFIRMATION (State 59) ----------------
+  if (state == 59) {
+    if (key == '#') {
+      //beep(150);
+      state = 6;  // Triggers dispense() in loop()
+    }
+    return;
+  }
+
+  // ---------------- LOYALTY L1: IDENTIFY CUSTOMER (State 20) ----------------
+  if (state == 20) {
+    if (key == 'C' && phoneNumber.length() > 0) {
+      phoneNumber.remove(phoneNumber.length() - 1);
+      showLoyaltyIdentifyScreen(false);
+      return;
+    }
+    if (key == '#' && phoneNumber.length() >= 9) {
+      state = 21;
+      animStep = 0;
+      showWaitingModal("Welcome Back", "Fetching your KORA rewards...", true);
+      sendPointsInquiry();
+      return;
+    }
+    if (isDigit(key) && phoneNumber.length() < 12) {
+      phoneNumber += key;
+      showLoyaltyIdentifyScreen(false);
+    }
+    return;
+  }
+
+  // ---------------- LOYALTY L2: DASHBOARD (State 22) ----------------
+  if (state == 22) {
+    if ((key == '#' || key == '1') && availablePoints > 0) {
+      state = 23;
+      pointsToRedeem = "";
+      showRedeemPointsScreen(true);
+    }
+    return;
+  }
+
+  // ---------------- LOYALTY L3: REDEEM POINTS INPUT (State 23) ----------------
+  if (state == 23) {
+    if (key == 'C' && pointsToRedeem.length() > 0) {
+      pointsToRedeem.remove(pointsToRedeem.length() - 1);
+      showRedeemPointsScreen(false);
+      return;
+    }
+    if (key == '#') {
+      int pts = pointsToRedeem.toInt();
+      if (pts > 0 && pts <= availablePoints) {
+        state = 24;
+        showRedeemConfirmScreen();
+      }
+      return;
+    }
+    if (isDigit(key) && pointsToRedeem.length() < 5) {
+      pointsToRedeem += key;
+      showRedeemPointsScreen(false);
+    }
+    return;
+  }
+
+  // ---------------- LOYALTY L4: REDEMPTION CONFIRMATION (State 24) ----------------
+  if (state == 24) {
+    if (key == '1' || key == 'C') {
+      state = 23;
+      showRedeemPointsScreen(true);
+    } else if (key == '#') {
+      state = 26;
+      animStep = 0;
+      showWaitingModal("Sending SMS Code", "Check your phone for 4-digit OTP", true);
+      sendPointsRedeem();
+    }
+    return;
+  }
+
+  // ---------------- LOYALTY SMS OTP ENTRY (State 25) ----------------
+  if (state == 25) {
+    if (key == 'C' && pointsOtpInput.length() > 0) {
+      pointsOtpInput.remove(pointsOtpInput.length() - 1);
+      showOtpInputScreen(false);
+      return;
+    }
+    if (key == '#' && pointsOtpInput.length() == 4) {
+      isRedemptionPour = true;
+      redeemedPtsUsed = pointsToRedeem.toInt();
+      state = 26;
+      animStep = 0;
+      showWaitingModal("Verifying Code", "Confirming your KORA redemption...", true);
+      sendPointsOtpVerify();
+      return;
+    }
+    if (isDigit(key) && pointsOtpInput.length() < 4) {
+      pointsOtpInput += key;
+      showOtpInputScreen(false);
+    }
+    return;
+  }
+
+  // ---------------- OPERATOR ADMIN PIN & MENU (States 90 & 91) ----------------
+  if (state == 90) {
+    if (key == '#') {
+      if (adminPinInput == ADMIN_PIN) {
+        //beep(100);
+        state = 91;
+        showAdminMenu();
+      } else {
+        //beep(500);
+        showAlertModal("Access Denied", "Incorrect operator security PIN.", true);
+        delay(2000);
+        resetToHome();
+      }
+      return;
+    }
+    if (key == 'C' && adminPinInput.length() > 0) {
+      adminPinInput.remove(adminPinInput.length() - 1);
+      showAdminPinScreen(false);
+      return;
+    }
+    if (isDigit(key) && adminPinInput.length() < 6) {
+      adminPinInput += key;
+      showAdminPinScreen(false);
+    }
+    return;
+  }
+
+  if (state == 91) {
+    if (key == '1') startCleaning(0.0);
+    else if (key == '2') startCleaning(5000.0);
+    else if (key == '3') startCleaning(500.0);
+    else if (key == '4') {
+      String netMsg = (WiFi.status() == WL_CONNECTED)
+                        ? ("WiFi: " + String(WIFI_SSID) + " | IP: " + WiFi.localIP().toString())
+                        : (modem.isNetworkConnected() ? "EG915 Cellular Online (" + String(apn) + ")" : "Offline - Check Router/SIM");
+      showAlertModal("Network Status", netMsg, false);
+      delay(3000);
+      showAdminMenu();
+    }
+    return;
+  }
+}
+
+// =====================================================================
+// SETUP
+// =====================================================================
+void setup() {
+  Serial.begin(115200);
+  delay(250);
+
+  // 1. Safe Relay Initialization
+  pinMode(RELAY1_PIN, OUTPUT);
+  pinMode(RELAY2_PIN, OUTPUT);
+  setPumpRelays(false);
+
+  // pinMode(BUZZER_PIN, OUTPUT);
+  // digitalWrite(BUZZER_PIN, LOW);
+
+  // 2. Initialize 2.8" ILI9341 Display
+  pinMode(TFT_BL, OUTPUT);
+  digitalWrite(TFT_BL, HIGH);
+
+  pinMode(TFT_RST, OUTPUT);
+  digitalWrite(TFT_RST, HIGH);
+  delay(10);
+  digitalWrite(TFT_RST, LOW);
+  delay(20);
+  digitalWrite(TFT_RST, HIGH);
+  delay(150);
+
+  tftSPI.begin(TFT_SCK, -1, TFT_MOSI, TFT_CS);
+  tft.begin(24000000);
+  tft.setRotation(3);  // 320x240 Landscape Kiosk
+
+  // Screen 0: Elegant KORA Splash Screen
+  showSplash("Starting KORA hardware...", 15);
+
+  // 3. Start the shared I2C bus using the proven wiring.
+  Wire.begin(I2C_SDA, I2C_SCL);
+  Wire.setClock(100000);
+  pinMode(KEYPAD_INT, INPUT);
+
+  // Initialize PN532 FIRST, then TCA8418. This order was
+  // verified in the standalone keypad + RFID test.
+  Serial.println("[RFID] Initializing PN532...");
+  nfc.begin();
+  uint32_t pn532Version = nfc.getFirmwareVersion();
+
+  if (pn532Version) {
+    Serial.printf("[RFID] PN532 detected. Firmware: %u.%u\n",
+                  (unsigned int)((pn532Version >> 16) & 0xFF),
+                  (unsigned int)((pn532Version >> 8) & 0xFF));
+    nfc.SAMConfig();
+    pn532Ready = true;
+    Serial.println("[RFID] PN532 ready.");
+  } else {
+    pn532Ready = false;
+    Serial.println("[RFID] ERROR: PN532 not detected.");
+  }
+
+  delay(100);
+
+  // Initialize keypad SECOND on the same I2C bus.
+  Serial.println("[KEYPAD] Initializing TCA8418...");
+  Wire.beginTransmission(TCA_ADDR);
+  if (Wire.endTransmission() == 0 && initKeypad()) {
+    attachInterrupt(digitalPinToInterrupt(KEYPAD_INT), keypadISR, FALLING);
+    Serial.println("[KEYPAD] TCA8418 ready.");
+  } else {
+    Serial.println("[KEYPAD] ERROR: TCA8418 initialization failed.");
+  }
+
+  showSplash("Calibrating flow sensor...", 40);
+
+  // 4. Flow Sensor & Calibration
+  pinMode(FLOW_PIN, INPUT);
+  attachInterrupt(digitalPinToInterrupt(FLOW_PIN), pulseISR, RISING);
+
+  prefs.begin("calibration", false);
+  mlPerPulse = prefs.getFloat("mlPulse", 6.25);
+
+  // 5. Connect WiFi or EG915 Cellular
+  showSplash("Connecting to KORA Cloud...", 70);
+  if (!connectWiFi()) {
+    showSplash("Connecting cellular network...", 85);
+    connectGSM();
+  }
+
+  connectMQTT();
+  showSplash("Ready.", 100);
+  delay(400);
+
+  lastActivityTime = millis();
+  showWelcomeHome();
+}
+
+// =====================================================================
+// MAIN LOOP
+// =====================================================================
+void loop() {
+  static unsigned long lastKeypadPoll = 0;
+  unsigned long now = millis();
+
+  // 1. Poll TCA8418 Keypad
+  if (interruptFlag || digitalRead(KEYPAD_INT) == LOW || now - lastKeypadPoll >= 20) {
+    interruptFlag = false;
+    lastKeypadPoll = now;
+    processKeyEvents();
+    Serial.printf("[AFTER KEYPAD] State = %d\n", state);
+  }
+
+  // 2. Dual Network Watchdog (WiFi Primary + EG915 GSM Fallback)
+  if (WiFi.status() == WL_CONNECTED) {
+    wifiOK = true;
+    if (activeNetwork != NET_WIFI) {
+      if (client.connected()) client.disconnect();
+      connectMQTT();
+    }
+  } else {
+    wifiOK = false;
+    if (activeNetwork == NET_WIFI || activeNetwork == NET_NONE) {
+      if (client.connected()) client.disconnect();
+      gsmOK = (!modem.isNetworkConnected() || !modem.isGprsConnected()) ? connectGSM() : true;
+      if (gsmOK) connectMQTT();
+    }
+
+    if (now - lastWifiAttempt >= WIFI_RETRY_INTERVAL) {
+      lastWifiAttempt = now;
+      if (WiFi.status() != WL_CONNECTED) WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+    }
+
+    if (!modem.isNetworkConnected() && (now - lastGsmAttempt >= GSM_RETRY_INTERVAL)) {
+      lastGsmAttempt = now;
+      gsmOK = connectGSM();
+    }
+  }
+
+  // 3. MQTT Keep-Alive Watchdog
+  if ((wifiOK || gsmOK) && !client.connected()) {
+    if (now - lastMqttAttempt >= MQTT_RETRY_INTERVAL) {
+      lastMqttAttempt = now;
+      connectMQTT();
+    }
+  }
+  if (client.connected()) client.loop();
+  Serial.printf("[AFTER MQTT] State = %d\n", state);
+
+  // 4. Signal Header Refresh
+  refreshSignalHeader();
+
+  // 5. Dispensing Milk Execution
+  if (state == 6) {
+    dispense();
+    return;
+  }
+
+  // 5b. Operator Line Flush / Cleaning Execution
+  if (state == 92 && isCleaningActive) {
+    dispensedML = pulseCount * mlPerPulse;
+    static unsigned long lastCleanUi = 0;
+    static uint8_t cleanWave = 0;
+    if (now - lastCleanUi >= 180) {
+      lastCleanUi = now;
+      cleanWave++;
+      updateDispensingScreenLive(dispensedML, cleaningVolumeTarget, cleanWave);
+      Serial.printf("[CLEAN/FLUSH PULSE] Count: %ld | Flushed: %d mL\n", pulseCount, (int)dispensedML);
+    }
+    if (cleaningVolumeTarget > 0 && dispensedML >= cleaningVolumeTarget) {
+      stopCleaning();
+      return;
+    }
+  }
+
+  // 5c. Smooth Non-Blocking Waiting Animations
+  if (now - lastAnimTick >= 400) {
+    lastAnimTick = now;
+    animStep++;
+    if (state == 51) showMpesaWaitingScreen(false);
+    else if (state == 53) showWaitingModal("Verifying Card", "Authorizing contactless payment...", false);
+    else if (state == 21) showWaitingModal("Welcome Back", "Fetching your KORA rewards...", false);
+    else if (state == 26) showWaitingModal("Please Wait", "Processing KORA rewards...", false);
+  }
+
+  // 6. 120s Session Inactivity Watchdog
+  if (state != 0 && state != 92 && (now - lastActivityTime >= STATE_TIMEOUT_MS)) {
+    //beep(150);
+    Serial.println("[RESET SOURCE] INACTIVITY TIMEOUT");
+    resetToHome();
+    return;
+  }
+
+  // 7. Serial Monitor Real-Time Flow Pulse Diagnostic Logger
+  if (isrPulseDetectedCount != (unsigned long)lastReportedPulseCount) {
+    unsigned long newPulses = isrPulseDetectedCount - (unsigned long)lastReportedPulseCount;
+    lastReportedPulseCount = isrPulseDetectedCount;
+    Serial.printf(">>> [FLOW SENSOR PULSE] GPIO %d | +%lu pulses | Total: %lu (%.2f mL) <<<\n",
+                  FLOW_PIN, newPulses, isrPulseDetectedCount, (float)isrPulseDetectedCount * mlPerPulse);
+  }
+  static int previousState = -1;
+
+  if (state != previousState) {
+    Serial.printf(
+      "[ATM STATE MONITOR] %d -> %d\n",
+      previousState,
+      state);
+
+    previousState = state;
+  }
+  // 8. Optional Contactless Card Scan
+  checkRfidReader();
+}

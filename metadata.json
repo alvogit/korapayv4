@@ -1,0 +1,6 @@
+{
+  "name": "M-Pesa IoT Payment Platform",
+  "description": "Smart payment collection system for vending machines with M-Pesa STK push, RFID cash customer cards, MQTT integration, role-aware WhatsApp AI chatbot, and customer loyalty retention engine.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
