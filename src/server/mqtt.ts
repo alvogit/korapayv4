@@ -10,7 +10,7 @@ export function getMqttConnectionStatus(): boolean {
 }
 
 export function initializeMqtt() {
-  const brokerUrl = process.env.MQTT_BROKER_URL;
+  const brokerUrl = "mqtts://mqtt.korapay.co.ke:8883";
   if (!brokerUrl) {
     console.warn('⚠️ No MQTT_BROKER_URL environment variable detected. MQTT connection disabled.');
     return;
@@ -19,8 +19,8 @@ export function initializeMqtt() {
   try {
     console.log(`Connecting to MQTT Broker at: ${brokerUrl}`);
     client = mqtt.connect(brokerUrl, {
-      username: process.env.MQTT_USERNAME,
-      password: process.env.MQTT_PASSWORD,
+      username: 'korapay',
+      password: 'paykora',
       reconnectPeriod: 5000,
       connectTimeout: 10000,
     });
