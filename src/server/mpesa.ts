@@ -1,4 +1,4 @@
-import { db } from './db.js';
+import { db, getDatabaseStatus } from './db.js';
 import { sendDispenseCommand, sendPaymentStatusResponse } from './mqtt.js';
 import { wsManager } from './ws.js';
 
@@ -813,6 +813,9 @@ function getSafaricomTimestamp(): string {
  * and transition them to FAILED state to prevent hanging UI / un-actioned transactions.
  */
 export async function cleanupPendingTransactions(timeoutMs: number = 120_000): Promise<number> {
+  if (!getDatabaseStatus().isMongoConnected) {
+    return 0;
+  }
   try {
     const allTxs = await db.getTransactions(100);
     const now = Date.now();

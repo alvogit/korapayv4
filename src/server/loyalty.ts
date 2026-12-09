@@ -236,6 +236,8 @@ export function initRetentionScheduler() {
   const TWELVE_HOURS_MS = 12 * 60 * 60 * 1000;
   scheduledRetentionTimer = setInterval(async () => {
     try {
+      const { getDatabaseStatus } = await import('./db.js');
+      if (!getDatabaseStatus().isMongoConnected) return;
       const config = await db.getWhatsAppConfig();
       if (config.autoFollowUpEnabled) {
         console.log('⏰ Running scheduled automated dormant customer follow-up check...');

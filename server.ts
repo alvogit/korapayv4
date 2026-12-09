@@ -102,7 +102,7 @@ async function startServer() {
   const authLimiter = createRateLimiter('auth', 10, 5 * 60 * 1000);
   const otpPinLimiter = createRateLimiter('otp-pin', 10, 5 * 60 * 1000);
 
-  // Connect to database (either real MongoDB block or JSON File DB fallback)
+  // Connect to MongoDB (MongoDB-only mode, no local JSON fallback)
   await connectDatabase();
 
   // Initialize MQTT broker listener
@@ -2052,7 +2052,7 @@ async function startServer() {
         return;
       }
 
-      // Normalize optional customer phone for loyalty tracking without colliding with DUMMY_PHONE_NUMBERS
+      // Normalize optional customer phone for loyalty tracking
       let storedPhone = 'WALKIN_CASH';
       let hasLoyaltyPhone = false;
       const rawPhone = String(req.body?.phoneNumber || '').replace(/[^0-9]/g, '');

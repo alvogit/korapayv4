@@ -225,7 +225,7 @@ export async function getAdminSetupStatus(_req: Request, res: Response) {
     const envAdminConfigured = Boolean((process.env.ADMIN_PASSWORD || '').trim());
     res.json({ needsSetup: !hasAdmin && !envAdminConfigured });
   } catch (err: any) {
-    res.status(500).json({ error: 'Failed to check admin setup status.' });
+    res.status(503).json({ error: err?.message || 'MongoDB is not connected. Configure MONGODB_URI.' });
   }
 }
 

@@ -1,5 +1,5 @@
 import mqtt from 'mqtt';
-import { db } from './db.js';
+import { db, getDatabaseStatus } from './db.js';
 import { wsManager } from './ws.js';
 
 let client: mqtt.MqttClient | null = null;
@@ -705,9 +705,10 @@ export async function sendConfigUpdateCommand(
  */
 export async function broadcastLoyaltyConfigUpdate() {
   try {
+    if (!getDatabaseStatus().isMongoConnected) return;
     const machines = await db.getMachines();
-    const machineList = machines && machines.length > 0 ? machines : [{ machineId: 'ATM_NBO_03' }];
-    for (const m of machineList) {
+    if (!machines || machines.length === 0) return;
+    for (const m of machines) {
       await sendConfigUpdateCommand(m.machineId);
     }
   } catch (err: any) {
